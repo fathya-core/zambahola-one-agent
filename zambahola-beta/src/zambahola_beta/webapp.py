@@ -238,6 +238,8 @@ def _save_auto(state: AppState) -> None:
             "port_tp_cooldown_until": state.port_tp_cooldown_until,
             "sell_ban_until": state.sell_ban_until,
             "flow_seen_ms": state.flow_seen_ms,
+            "last_rotation_ts": state.last_rotation_ts,
+            "flex_rearm_candle": state.flex_rearm_candle,
         }), "utf-8")
     except Exception:  # noqa: BLE001
         pass
@@ -253,6 +255,8 @@ def _load_auto(state: AppState) -> None:
         state.pnl_peak_usd = float(d.get("pnl_peak_usd", state.pnl_peak_usd))
         state.port_tp_cooldown_until = float(d.get("port_tp_cooldown_until", state.port_tp_cooldown_until))
         state.flow_seen_ms = float(d.get("flow_seen_ms", state.flow_seen_ms))
+        state.last_rotation_ts = float(d.get("last_rotation_ts", state.last_rotation_ts))
+        state.flex_rearm_candle = str(d.get("flex_rearm_candle", state.flex_rearm_candle))
         raw = d.get("sell_ban_until")
         if isinstance(raw, dict):
             state.sell_ban_until = {str(k): float(v) for k, v in raw.items()}
@@ -272,6 +276,7 @@ _PERSIST_FIELDS = (
     "max_entry_gap_pct", "entry_quality_dd_penalty", "entry_max_dd",
     "max_spike_1d", "spike_base_max", "min_score_frac",
     "max_lev", "lev_target_vol", "lev_gross_cap", "lev_overrides",
+    "flex_rearm", "flex_rearm_frac", "flex_rearm_min_hours",
     "margin",
 )
 
@@ -707,6 +712,16 @@ class AppConfig:
     # its decision candle; this blocks exactly that. Execution-layer only (a daily
     # backtest enters AT the close so gap=0 and it never triggers there).
     max_entry_gap_pct: float = 0.10
+    # FLEX ROTATION RE-ARM: the daily candle gate leaves freed cash dead for up to ~24h
+    # when intraday protection (stops / book-drop exits) empties the book right after the
+    # morning rotation. ONCE per candle, if the actually-deployed value has fallen below
+    # flex_rearm_frac of the day's PLANNED deployment and the day's rotation settled at
+    # least flex_rearm_min_hours ago, the gate re-opens for one extra rotation into
+    # guard-passing alternates. All entry guards (knife/pump/dd/bans/conviction) still
+    # apply, so this cannot reintroduce hourly churn — it only recycles idle budget.
+    flex_rearm: bool = True
+    flex_rearm_frac: float = 0.5
+    flex_rearm_min_hours: float = 3.0
     live: bool = False  # SAFE default; enable REAL trading via --live / watchdog -Live / dashboard toggle
     # REAL leverage via CROSS-MARGIN borrowing (the user's key has enableMargin;
     # futures is a separate permission that is off). Toggled ONLY through the
@@ -736,6 +751,8 @@ class AppState:
     port_tp_cooldown_until: float = 0.0  # park banked profit in cash until this epoch
     sell_ban_until: dict = field(default_factory=dict)  # sym -> epoch; no re-buy after forced sell
     flow_seen_ms: float = 0.0  # last processed margin-wallet transfer (external-flow detector)
+    last_rotation_ts: float = 0.0  # epoch of the last COMMITTED rotation (flex re-arm timing)
+    flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def log(self, msg: str) -> None:
@@ -1062,6 +1079,30 @@ def _should_rotate(sig_as_of: str, last_candle: str, force: bool) -> bool:
     if not sig_as_of:  # no candle stamp -> don't block (fail open, act)
         return True
     return sig_as_of != last_candle
+
+
+def _flex_rearm_due(now_ts: float, last_rotation_ts: float, flex_used_candle: str,
+                    sig_as_of: str, deployed_usd: float, target_frac: float,
+                    equity_usd: float, frac_thresh: float, min_hours: float) -> str:
+    """Return a human reason when ONE extra same-candle rotation is allowed, else ''.
+
+    The daily gate is right for anti-churn but wrong for dead cash: when stops or
+    book-drop exits empty the book at 08:00, the freed budget idles ~19h until the
+    next candle. Allow a single re-rotation per candle when LESS than `frac_thresh`
+    of the day's planned deployment (`target_frac` of equity) is actually invested
+    and the day's rotation settled >= `min_hours` ago. Entry guards still filter
+    every candidate, and the once-per-candle cap keeps churn impossible."""
+    if not sig_as_of or sig_as_of == flex_used_candle:
+        return ""
+    if equity_usd <= 0 or target_frac <= 0.01:
+        return ""
+    if last_rotation_ts <= 0 or (now_ts - last_rotation_ts) < min_hours * 3600:
+        return ""
+    deployed_frac = max(0.0, deployed_usd) / equity_usd
+    if deployed_frac >= frac_thresh * target_frac:
+        return ""
+    return (f"منفّذ {deployed_frac * 100:.0f}% من خطة اليوم "
+            f"({target_frac * 100:.0f}%) والباقي كاش خامل")
 
 
 def _book_drop_exits(held_syms, book: set, exclude: set) -> set:
@@ -1619,6 +1660,33 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         if knifed:
             state.log("🔪 تجنّب سكين طايح — إلغاء دخول: " + " · ".join(knifed))
 
+    # FLEX ROTATION RE-ARM: once per candle, when intraday exits left most of the
+    # day's planned deployment sitting in cash, re-open the gate so the idle budget
+    # rotates into guard-passing alternates instead of waiting for tomorrow's candle.
+    # Runs AFTER the knife guard so blocked entries don't count as "idle plan".
+    if (not rotate) and cfg.flex_rearm and not breaker and targets:
+        eq_flex = balances.get("USDT", 0.0)
+        for s3 in whitelist:
+            base3 = s3[:-4] if s3.endswith("USDT") else s3
+            q3, px3 = balances.get(base3, 0.0), prices.get(s3, 0.0)
+            if q3 > 0 and px3 > 0:
+                eq_flex += q3 * px3
+        if use_margin:
+            eq_flex -= float(mstats.get("debt_usdt", 0.0))
+        deployed_usd = sum(p3.qty * prices.get(s3, 0.0)
+                           for s3, p3 in led.positions.items() if p3.qty > 1e-9)
+        target_frac = sum(w3 for w3 in targets.values() if w3 > 0)
+        flex_reason = _flex_rearm_due(
+            time.time(), state.last_rotation_ts, state.flex_rearm_candle, sig_as_of,
+            deployed_usd, target_frac, eq_flex,
+            cfg.flex_rearm_frac, cfg.flex_rearm_min_hours)
+        if flex_reason:
+            rotate = True
+            with state.lock:
+                state.flex_rearm_candle = sig_as_of
+            _save_auto(state)
+            state.log(f"🔓 تدوير مرن: {flex_reason} — دورة إضافية على نفس الشمعة")
+
     # SMALL-CAPITAL CONSOLIDATION: with a small live book, the weakest pick's target
     # can fall below the exchange min-notional and would silently never fill — merge
     # that weight into the fillable picks instead of leaving it as dead cash.
@@ -1671,6 +1739,7 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     if sig_as_of:
         with state.lock:
             state.last_rebalance_candle = sig_as_of
+            state.last_rotation_ts = time.time()
         _save_auto(state)
 
     from .universe import last_volumes

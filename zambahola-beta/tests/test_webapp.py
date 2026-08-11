@@ -8,6 +8,7 @@ from zambahola_beta.webapp import (
     _apply_reentry_bans,
     _book_drop_exits,
     _falling_knife_skips,
+    _flex_rearm_due,
     _levered_targets,
     _margin_deleverage_usd,
     _port_tp_should_bank,
@@ -20,6 +21,35 @@ from zambahola_beta.webapp import (
 )
 from zambahola_beta.ledger import Ledger, Position
 import time
+
+
+def test_flex_rearm_fires_when_intraday_exits_empty_the_book():
+    # 03:36 rotation deployed the plan; stops/book-drops emptied it by 08:00;
+    # 4h later most of the planned 30% sits in cash -> one extra rotation allowed.
+    reason = _flex_rearm_due(
+        now_ts=10_000 + 4 * 3600, last_rotation_ts=10_000,
+        flex_used_candle="", sig_as_of="2026-08-11",
+        deployed_usd=0.0, target_frac=0.30, equity_usd=2700.0,
+        frac_thresh=0.5, min_hours=3.0)
+    assert reason != ""
+
+
+def test_flex_rearm_guards_hours_once_per_candle_and_deployed_plan():
+    base = dict(now_ts=10_000 + 4 * 3600, last_rotation_ts=10_000,
+                flex_used_candle="", sig_as_of="2026-08-11",
+                deployed_usd=0.0, target_frac=0.30, equity_usd=2700.0,
+                frac_thresh=0.5, min_hours=3.0)
+    # too soon after the day's rotation -> wait
+    assert _flex_rearm_due(**{**base, "now_ts": 10_000 + 2 * 3600}) == ""
+    # this candle already spent its single flex re-arm -> blocked
+    assert _flex_rearm_due(**{**base, "flex_used_candle": "2026-08-11"}) == ""
+    # plan mostly deployed (PUMP held: $505 of a 29% plan on $2688) -> no re-arm
+    assert _flex_rearm_due(**{**base, "deployed_usd": 505.0, "target_frac": 0.29,
+                              "equity_usd": 2688.0}) == ""
+    # scan wants all-cash (nothing worth buying) -> flex must not force entries
+    assert _flex_rearm_due(**{**base, "target_frac": 0.0}) == ""
+    # fresh start: no rotation committed yet -> never flex before the first one
+    assert _flex_rearm_due(**{**base, "last_rotation_ts": 0.0}) == ""
 
 
 def test_port_tp_banks_on_giveback_from_peak():
