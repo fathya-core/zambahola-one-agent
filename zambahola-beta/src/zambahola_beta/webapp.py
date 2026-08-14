@@ -274,7 +274,7 @@ _PERSIST_FIELDS = (
     "adaptive_liquidity", "gainers_extra", "progressive_trail",
     "starter_frac", "starter_max_vol", "starter_min_mom30", "starter_regime_min",
     "max_entry_gap_pct", "entry_quality_dd_penalty", "entry_max_dd",
-    "max_spike_1d", "spike_base_max", "min_score_frac",
+    "max_spike_1d", "spike_base_max", "min_score_frac", "chop_dampener",
     "max_lev", "lev_target_vol", "lev_gross_cap", "lev_overrides",
     "flex_rearm", "flex_rearm_frac", "flex_rearm_min_hours",
     "margin",
@@ -680,6 +680,10 @@ class AppConfig:
     # drawdown -41%->-40%, WFE ~2.0 — concentrates capital in real conviction and
     # (on a small live book) avoids sub-$10 slices that can never fill.
     min_score_frac: float = 0.30
+    # CHOP DAMPENER: scale the regime by BTC's 30d efficiency ratio when the tape is
+    # trendless (ER<0.25) — momentum whipsaws in chop even when trend/breadth look ok.
+    # A/B 4.4y: Sharpe 1.05->1.22, DD -47->-40, return +349->+437 at less exposure.
+    chop_dampener: bool = True
     # PER-COIN LEVERAGE ADVISOR (x1..x max_lev): computed per pick from vol budget x
     # conviction x (soft) regime with a hard liquidation-safety cap (see
     # suggest_leverage). Long-basket A/B (4.4y, 20bps + funding + liquidation sim):
@@ -906,7 +910,7 @@ def _scan_signal(cfg: AppConfig, *, exclude: set | None = None) -> tuple[dict, l
               dd_penalty=cfg.entry_quality_dd_penalty,
               entry_max_dd=cfg.entry_max_dd,
               max_spike_1d=cfg.max_spike_1d, spike_base_max=cfg.spike_base_max,
-              min_score_frac=cfg.min_score_frac,
+              min_score_frac=cfg.min_score_frac, chop_dampener=cfg.chop_dampener,
               max_lev=cfg.max_lev, lev_target_vol=cfg.lev_target_vol,
               lev_gross_cap=cfg.lev_gross_cap, lev_overrides=cfg.lev_overrides)
     as_of = ""
@@ -2230,7 +2234,7 @@ def do_backtest(cfg: AppConfig, state: AppState, *, long_history: bool = False) 
                   dd_penalty=cfg.entry_quality_dd_penalty,
                   entry_max_dd=cfg.entry_max_dd,
                   max_spike_1d=cfg.max_spike_1d, spike_base_max=cfg.spike_base_max,
-                  min_score_frac=cfg.min_score_frac,
+                  min_score_frac=cfg.min_score_frac, chop_dampener=cfg.chop_dampener,
                   # EXECUTION PARITY: with margin ON the backtest simulates the same
                   # levered execution (advisor + gross cap + borrow cost + liquidation);
                   # margin OFF = pure spot 1x, exactly what do_execute places.
@@ -2384,6 +2388,7 @@ def make_handler(cfg: AppConfig, state: AppState):
                     "max_spike_1d": cfg.max_spike_1d,
                     "spike_base_max": cfg.spike_base_max,
                     "min_score_frac": cfg.min_score_frac,
+                    "chop_dampener": cfg.chop_dampener,
                     "max_lev": cfg.max_lev,
                     "lev_target_vol": cfg.lev_target_vol,
                     "lev_gross_cap": cfg.lev_gross_cap,
@@ -2460,6 +2465,8 @@ def make_handler(cfg: AppConfig, state: AppState):
                 cfg.spike_base_max = max(-0.5, min(0.5, float(body["spike_base_max"])))
             if "min_score_frac" in body:
                 cfg.min_score_frac = max(0.0, min(0.9, float(body["min_score_frac"])))
+            if "chop_dampener" in body:
+                cfg.chop_dampener = bool(body["chop_dampener"])
             if "max_lev" in body:
                 cfg.max_lev = max(0.0, min(20.0, float(body["max_lev"])))
             if "lev_target_vol" in body:

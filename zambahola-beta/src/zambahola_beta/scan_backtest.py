@@ -60,6 +60,8 @@ def backtest_scan(
     funding_daily: float = 0.0003,
     regime_breadth: float = 0.4,
     lev_spike_held_exempt: bool = True,
+    chop_dampener: bool = False,
+    chop_er_window: int = 20,
 ) -> dict:
     frames = {s: df for s, df in frames.items() if len(df) >= min_bars}
     if len(frames) < 2:
@@ -92,6 +94,17 @@ def backtest_scan(
     if regime_breadth > 0:
         breadth_arr = (pd.DataFrame(cons) >= 0.5).mean(axis=1).to_numpy()
 
+    # CHOP DAMPENER (A/B): Kaufman Efficiency Ratio of the leader — |net move| /
+    # sum(|daily moves|) over `chop_er_window` days. ER ~1 = clean trend, ER ~0 =
+    # pure chop. Momentum entries whipsaw in chop (EDEN/BOME/KAITO-style bleed), so
+    # below ER 0.25 exposure is scaled by 0.5+2*ER (smooth, floor 0.5x at ER=0).
+    er_arr = None
+    if chop_dampener and leader in names:
+        p_l = px[leader]
+        net_move = (p_l - p_l.shift(chop_er_window)).abs()
+        path_len = p_l.diff().abs().rolling(chop_er_window).sum()
+        er_arr = (net_move / path_len).to_numpy()
+
     # align Fear & Greed (sentiment) to the trading dates if provided
     fng_arr = None
     if fng_df is not None and fng_greed_cut > 0 and not fng_df.empty:
@@ -117,6 +130,10 @@ def backtest_scan(
                 combined = ((1.0 - regime_breadth) * combined
                             + regime_breadth * float(breadth_arr[t]))
             regime = regime_floor + (1.0 - regime_floor) * combined
+        if er_arr is not None:
+            er_t = er_arr[t]
+            if er_t == er_t:  # not NaN
+                regime *= min(1.0, 0.5 + 2.0 * float(er_t))
         eff_total = max_total * regime
         # sentiment overlay: trim exposure when the crowd is in extreme greed (froth)
         if fng_arr is not None:

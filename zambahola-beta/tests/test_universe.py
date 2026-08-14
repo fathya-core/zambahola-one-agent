@@ -354,6 +354,21 @@ def test_scan_regime_cuts_exposure_when_btc_weak():
     assert 0 < sum(res["targets"].values()) <= res["regime"] + 1e-6
 
 
+def test_market_regime_chop_dampener_cuts_trendless_tape():
+    n = 260
+    alt = _frame(np.linspace(100.0, 320.0, n))
+    # monotonic leader (up OR down): efficiency ratio ~1 -> dampener is a no-op;
+    # the ER measures trendINESS, not direction (direction is consensus's job).
+    trend = {"BTCUSDT": _frame(np.linspace(100.0, 300.0, n)), "ALTUSDT": alt}
+    assert abs(market_regime(trend) - market_regime(trend, chop_dampener=False)) < 1e-9
+    # pure zigzag leader: huge daily path, ~zero net move -> ER ~0 -> regime halved.
+    zig = 100.0 * (1.0 + 0.03 * np.where(np.arange(n) % 2 == 0, 1.0, -1.0))
+    chop = {"BTCUSDT": _frame(zig), "ALTUSDT": alt}
+    damped = market_regime(chop)
+    raw = market_regime(chop, chop_dampener=False)
+    assert damped <= 0.55 * raw + 1e-9
+
+
 class _Resp:
     def __init__(self, payload):
         self._payload = payload
