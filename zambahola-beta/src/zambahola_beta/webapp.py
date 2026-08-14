@@ -269,7 +269,7 @@ _PERSIST_FIELDS = (
     "rebalance_band", "take_profit_pct", "take_profit_frac", "breaker_pct", "max_correlation",
     "stop_pct", "conviction_power", "vol_power", "cap_vol_ref", "target_vol", "profit_lock_arm", "profit_lock_giveback",
     "min_hold_hours", "hard_stop_pct",
-    "port_tp_arm_usd", "port_tp_giveback", "port_tp_sell_frac", "port_tp_cooldown_h",
+    "port_tp_arm_usd", "port_tp_arm_frac", "port_tp_giveback", "port_tp_sell_frac", "port_tp_cooldown_h",
     "max_weight", "reentry_ban_hours", "stop_cooldown_hours", "participation_cap",
     "adaptive_liquidity", "gainers_extra", "progressive_trail",
     "starter_frac", "starter_max_vol", "starter_min_mom30", "starter_regime_min",
@@ -699,7 +699,13 @@ class AppConfig:
     profit_lock_giveback: float = 0.07  # FLOOR give-back; actual is vol-adaptive (7%-18%)
     min_hold_hours: float = 24.0  # anti-churn: hold a new position at least this long (rotation only)
     # portfolio take-profit ratchet: bank winners when the WHOLE book rolls over from its peak
-    port_tp_arm_usd: float = 2500.0  # only active once strategy PnL peaked >= this many $ (~5% of capital; hair-trigger banking kills winners early)
+    port_tp_arm_usd: float = 2500.0  # LEGACY absolute arm; used only when max_total_usd<=0 (see port_tp_arm_frac)
+    # arm the ratchet once strategy PnL peaks >= this FRACTION of the budget. The old
+    # absolute $2500 default was ~5% of a $50k budget; at $2.6k capital it required
+    # +92% before ANY portfolio peak was protected (peak +$49 round-tripped to -$47
+    # with the ratchet effectively disabled). Fraction self-scales with capital;
+    # $50 floor keeps noise-level "peaks" from triggering fee-paying churn.
+    port_tp_arm_frac: float = 0.05
     port_tp_giveback: float = 0.3  # bank when PnL gives back this FRACTION of the peak gain (let winners breathe)
     port_tp_sell_frac: float = 0.5  # how much of each winner to bank (lock to cash)
     port_tp_cooldown_h: float = 8.0  # after banking, park profit in cash (no new buys) this long
@@ -952,6 +958,18 @@ def _portfolio_records(frames: dict, symbols: list[str], cfg: AppConfig) -> list
         return None
 
 
+def _port_tp_arm(arm_usd: float, arm_frac: float, budget_usd: float) -> float:
+    """Effective $ threshold that arms the portfolio take-profit ratchet.
+
+    Capital-relative (`arm_frac` x budget, floored at $50) so it survives capital
+    changes; the legacy absolute `arm_usd` only applies when there is no budget cap
+    to scale from. A stale absolute from a bigger-capital era otherwise disables
+    the ratchet entirely (the $2500 default needed +92% on a $2.7k account)."""
+    if budget_usd > 0:
+        return max(50.0, arm_frac * budget_usd)
+    return arm_usd
+
+
 def _port_tp_should_bank(cur: float | None, peak: float,
                          arm: float, giveback: float) -> bool:
     """Portfolio take-profit trigger: armed once the book's $ PnL peaked >= `arm`,
@@ -1006,6 +1024,13 @@ def do_check(cfg: AppConfig, state: AppState, *, with_portfolio: bool = False) -
             save_ledger(led)
             cur_usd = led.summary(prices).get("strategy_pnl")
             if cur_usd is not None and cur_usd > state.pnl_peak_usd:
+                # visibility: announce the ratchet ARMING once per crossing so the
+                # operator can see peak-protection is live (it was silent before).
+                arm_now = _port_tp_arm(cfg.port_tp_arm_usd, cfg.port_tp_arm_frac,
+                                       cfg.max_total_usd)
+                if state.pnl_peak_usd < arm_now <= cur_usd:
+                    state.log(f"🔒 تسلّح جني ربح المحفظة: القمة +${cur_usd:.0f} ≥ ${arm_now:.0f} — "
+                              f"يبنك الرابحين إذا رجع الربح {cfg.port_tp_giveback*100:.0f}% من القمة")
                 state.pnl_peak_usd = cur_usd  # high-water mark ($) for the portfolio ratchet
                 _save_auto(state)
 
@@ -1454,7 +1479,7 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     if cur_usd is not None and cur_usd > state.pnl_peak_usd:
         state.pnl_peak_usd = cur_usd
     now_ts = time.time()
-    port_tp_arm = max(cfg.port_tp_arm_usd, 0.05 * cfg.max_total_usd)  # never arm below 5% of capital
+    port_tp_arm = _port_tp_arm(cfg.port_tp_arm_usd, cfg.port_tp_arm_frac, cfg.max_total_usd)
     if (not breaker and now_ts >= state.port_tp_cooldown_until
             and led.invested() > 0
             and _port_tp_should_bank(cur_usd, state.pnl_peak_usd,
@@ -2344,6 +2369,10 @@ def make_handler(cfg: AppConfig, state: AppState):
                     "min_hold_hours": cfg.min_hold_hours,
                     "hard_stop_pct": cfg.hard_stop_pct,
                     "port_tp_arm_usd": cfg.port_tp_arm_usd,
+                    "port_tp_arm_frac": cfg.port_tp_arm_frac,
+                    "port_tp_arm_eff": round(_port_tp_arm(cfg.port_tp_arm_usd,
+                                                          cfg.port_tp_arm_frac,
+                                                          cfg.max_total_usd), 2),
                     "port_tp_giveback": cfg.port_tp_giveback,
                     "starter_frac": cfg.starter_frac,
                     "starter_max_vol": cfg.starter_max_vol,
@@ -2466,6 +2495,8 @@ def make_handler(cfg: AppConfig, state: AppState):
                 cfg.hard_stop_pct = max(0.03, min(0.9, float(body["hard_stop_pct"])))
             if "port_tp_arm_usd" in body:
                 cfg.port_tp_arm_usd = max(10.0, float(body["port_tp_arm_usd"]))
+            if "port_tp_arm_frac" in body:
+                cfg.port_tp_arm_frac = max(0.005, min(0.5, float(body["port_tp_arm_frac"])))
             if "port_tp_giveback" in body:
                 cfg.port_tp_giveback = max(0.05, min(0.9, float(body["port_tp_giveback"])))
             if "port_tp_sell_frac" in body:

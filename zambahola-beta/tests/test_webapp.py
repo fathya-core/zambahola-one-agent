@@ -11,6 +11,7 @@ from zambahola_beta.webapp import (
     _flex_rearm_due,
     _levered_targets,
     _margin_deleverage_usd,
+    _port_tp_arm,
     _port_tp_should_bank,
     _reconcile_ledger,
     _resolve_whitelist,
@@ -50,6 +51,18 @@ def test_flex_rearm_guards_hours_once_per_candle_and_deployed_plan():
     assert _flex_rearm_due(**{**base, "target_frac": 0.0}) == ""
     # fresh start: no rotation committed yet -> never flex before the first one
     assert _flex_rearm_due(**{**base, "last_rotation_ts": 0.0}) == ""
+
+
+def test_port_tp_arm_scales_with_capital_not_stale_absolute():
+    # the $2500 legacy absolute was ~5% of a $50k budget; on a $2.6k budget the
+    # ratchet must arm at 5% of THAT (=$130), not demand +92% first.
+    assert _port_tp_arm(2500.0, 0.05, 2600.0) == 130.0
+    # big budget: fraction scales up with it
+    assert _port_tp_arm(2500.0, 0.05, 50_000.0) == 2500.0
+    # tiny budget: $50 floor stops noise-level "peaks" triggering fee churn
+    assert _port_tp_arm(2500.0, 0.05, 400.0) == 50.0
+    # no budget cap to scale from -> legacy absolute applies
+    assert _port_tp_arm(2500.0, 0.05, 0.0) == 2500.0
 
 
 def test_port_tp_banks_on_giveback_from_peak():
