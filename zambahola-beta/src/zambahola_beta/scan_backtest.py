@@ -62,6 +62,8 @@ def backtest_scan(
     lev_spike_held_exempt: bool = True,
     chop_dampener: bool = False,
     chop_er_window: int = 20,
+    mom7_confirm: bool = False,
+    weekly_sma: int = 0,
 ) -> dict:
     frames = {s: df for s, df in frames.items() if len(df) >= min_bars}
     if len(frames) < 2:
@@ -84,6 +86,9 @@ def backtest_scan(
     # single-day pump detector: last-day return vs the 6-day base ending the day before
     ret1d = {n: px[n].pct_change(1) for n in names}
     base_prior = {n: px[n].shift(1) / px[n].shift(7) - 1.0 for n in names}
+    # A/B gates: last-week momentum confirm and weekly (~20w SMA) level confirm
+    mom7 = {n: px[n].pct_change(7) for n in names} if mom7_confirm else {}
+    sma_w = {n: px[n].rolling(weekly_sma).mean() for n in names} if weekly_sma > 0 else {}
     roll_min = {n: px[n].rolling(60).min() for n in names} if allow_short else {}
     btc_cons = trend_consensus(px[leader]) if leader in names else None
     btc_mom90 = px[leader].pct_change(90) if leader in names else None
@@ -174,6 +179,14 @@ def backtest_scan(
                 if (not pd.isna(r1) and not pd.isna(bp)
                         and r1 >= max_spike_1d and bp <= spike_base_max):
                     continue  # one-day pump on a dead base (DODO) — not a real trend
+            if not is_starter and mom7_confirm:
+                r7 = mom7[n].iloc[t]
+                if not pd.isna(r7) and float(r7) <= 0:
+                    continue  # last week bleeding — wait for weekly re-acceleration
+            if not is_starter and weekly_sma > 0:
+                sw = sma_w[n].iloc[t]
+                if not pd.isna(sw) and float(px[n].iloc[t]) < float(sw):
+                    continue  # below the weekly line — higher timeframe not confirming
             ra = (m9 / v) if v > 0 else 0.0
             ac = (m3 - m9 / 3) if not pd.isna(m3) else 0.0
             rel = (m9 - btc_mom90.iloc[t]) if (btc_mom90 is not None and not pd.isna(btc_mom90.iloc[t])) else 0.0

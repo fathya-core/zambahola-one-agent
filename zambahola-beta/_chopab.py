@@ -31,9 +31,14 @@ def wfe(extra: dict) -> tuple[dict, float, float]:
     oos_r = backtest_scan(frames, start_index=split, **common, **extra)
     return full, is_r.get("sharpe", 0.0), oos_r.get("sharpe", 0.0)
 
-variants = [("أساس (بدون مخمد)", {})]
-for wdw in (20, 25, 30, 35, 40):
-    variants.append((f"مخمد ER{wdw}", {"chop_dampener": True, "chop_er_window": wdw}))
+base = {"chop_dampener": True, "chop_er_window": 30}  # live config now
+variants = [
+    ("أساس (مخمد ER30 فقط)", dict(base)),
+    ("+ زخم أسبوع mom7>0", dict(base, mom7_confirm=True)),
+    ("+ خط 20 أسبوع SMA140", dict(base, weekly_sma=140)),
+    ("+ خط 14 أسبوع SMA98", dict(base, weekly_sma=98)),
+    ("+ الاثنين معاً", dict(base, mom7_confirm=True, weekly_sma=140)),
+]
 
 for label, extra in variants:
     r, s_is, s_oos = wfe(extra)
