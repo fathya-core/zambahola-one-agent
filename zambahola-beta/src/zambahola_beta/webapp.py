@@ -2029,6 +2029,16 @@ def do_flatten(cfg: AppConfig, state: AppState, *, full: bool = False, cap: int 
     led = load_ledger()
     state.log(("♻️ بداية نظيفة: تصفية كل الأصول لـUSDT" if full else "🛑 طوارئ: تصفية المراكز لنقد")
               + f" ({len(candidates)} عملة)")
+    # the KILL SWITCH means "get me out and STAY out": without pausing auto-execution
+    # the next cycle just re-buys the book (Aug 14: flatten 23:47 -> auto re-bought
+    # 00:15), turning the emergency button into a fee-paying revolving door. The user
+    # re-arms trading explicitly from the dashboard when ready. Clean start (full=True)
+    # keeps auto on — that flow intentionally rebuilds the book right away.
+    if not full and state.auto_execute:
+        with state.lock:
+            state.auto_execute = False
+        _save_auto(state)
+        state.log("⏸️ أُوقف التنفيذ التلقائي مع الطوارئ — فعّله من اللوحة متى ما جهزت")
     placed = 0
     for sym, usd, price, qty in candidates:
         try:
@@ -2398,6 +2408,12 @@ def make_handler(cfg: AppConfig, state: AppState):
             if body.get("mode") in ("scan", "ensemble", "rotation", "trend"):
                 cfg.mode = body["mode"]
             if body.get("interval") in ("1d", "12h", "8h", "6h", "4h", "1h"):
+                if body["interval"] != cfg.interval and body["interval"] != "1d":
+                    # every close of the SHORTER candle re-opens the rotation gate ->
+                    # more rotations/fees than the validated daily cadence (Aug 14:
+                    # 12h->4h->8h switching churned PROM/ACE/LINK in one evening).
+                    state.log(f"⚠️ فاصل {body['interval']}: الاستراتيجية معايرة ومختبرة على 1d — "
+                              "فاصل أقصر يعني تدويراً مع كل شمعة أقصر (صفقات ورسوم أكثر بلا اختبار)")
                 cfg.interval = body["interval"]
             if "rebalance_band" in body:
                 cfg.rebalance_band = max(0.0, min(0.9, float(body["rebalance_band"])))
