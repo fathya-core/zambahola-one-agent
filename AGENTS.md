@@ -31,9 +31,35 @@ No database, Docker, or external APIs in v0.
 
 ### VM update script
 
-```bash
-npm run setup
-```
+The registered cloud update script refreshes **both** products (Node one-agent
+via `npm run setup`, and the Python `zambahola-beta` venv). It self-heals the
+`python3-venv` system package and is idempotent, so you normally do not run it by
+hand. Node-only refresh is still just `npm run setup` from the repo root.
+
+### ZAMBAHOLA BETA (Python — `zambahola-beta/`)
+
+Separate, self-contained product (the honest/validated ML core + a visual
+trading advisor). It is **not** part of the pnpm workspace.
+
+- **Venv:** `zambahola-beta/.venv` (created by the update script). Run everything
+  with `zambahola-beta/.venv/bin/python -m ...` — there is no global install.
+- **Lint / test:** `ruff check src tests` and `pytest` (185 tests). Commands are
+  documented in `zambahola-beta/README.md`; run them via the venv python. Note:
+  `ruff check` currently surfaces pre-existing style findings — a non-zero exit is
+  expected, it is not an environment breakage.
+- **Hello-world pipeline (offline, no network):**
+  `python -m zambahola_beta.cli run --synthetic` → prints an honest
+  `has_edge_after_costs` verdict. Great smoke test that needs no market data.
+- **Dashboard (port 8799):** `python -m zambahola_beta.cli console --port 8799
+  --no-browser ...`. In cloud, **do not** use the default `--mode scan`: the
+  universe scanner hits the 24h-ticker endpoint which has **no geo-failover** and
+  451s. Use `--mode ensemble --assets BTCUSDT,ETHUSDT,... --interval 1d` — kline
+  fetches auto-failover to `data-api.binance.vision` (reachable), so the advisor
+  runs on **real** market data. Without keys, the account panel stays in
+  advisory mode (`connected: false`), which is expected in cloud.
+- **Live/testnet trading** needs `ZAMBAHOLA_TESTNET_KEYS_FILE` / `ZAMBAHOLA_KEYS_FILE`
+  pointing at key files outside the repo — unavailable in cloud, so execution and
+  the `execute` command cannot be exercised here (signal/allocate/portfolio can).
 
 ### Geo-blocked exchanges (common in cloud VMs)
 
