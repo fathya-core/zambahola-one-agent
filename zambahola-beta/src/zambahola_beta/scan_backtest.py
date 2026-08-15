@@ -70,6 +70,20 @@ def backtest_scan(
         return {"ok": False, "error": "need >=2 coins with enough history"}
 
     closes = align_closes(frames)
+    # SELF-HEAL a clipped panel: alignment is an inner join on dates, so ONE
+    # gappy coin (trading halt, partial fetch) or late listing clips the whole
+    # window below the warmup and the run dies with "not enough aligned history".
+    # Drop the sparsest-coverage coin and re-align until the window is usable.
+    def _coverage(df: pd.DataFrame) -> tuple[float, int]:
+        t0 = pd.to_datetime(df["open_time"].iloc[0])
+        t1 = pd.to_datetime(df["open_time"].iloc[-1])
+        span = max(1.0, (t1 - t0).days + 1.0)
+        return len(df) / span, len(df)
+
+    while len(closes) <= warmup + 65 and len(frames) > 2:
+        worst = min(frames, key=lambda s: _coverage(frames[s]))
+        frames = {s: df for s, df in frames.items() if s != worst}
+        closes = align_closes(frames)
     names = [c for c in closes.columns if c != "open_time"]
     px = closes[names].astype(float)
     rets = px.pct_change()

@@ -39,6 +39,27 @@ def test_backtest_needs_enough_coins():
     assert res["ok"] is False
 
 
+def test_backtest_drops_young_listing_instead_of_clipping_panel():
+    """Alignment is an inner date join: one 100-day listing would clip a 400-day
+    panel to 100 aligned days (< warmup) and kill the whole run. The self-heal
+    must drop the sparse coin and run on the remaining full-history coins."""
+    rng = np.random.default_rng(3)
+    n = 400
+
+    def series(drift: float, m: int) -> np.ndarray:
+        return 100 * np.cumprod(1 + rng.normal(drift, 0.02, m))
+
+    old = {s: _frame(series(d, n)) for s, d in
+           (("BTCUSDT", 0.002), ("AUSDT", 0.004), ("BUSDT", 0.003))}
+    young = _frame(series(0.005, 100))
+    # young coin covers only the LAST 100 dates of the old coins' calendar
+    young["open_time"] = old["BTCUSDT"]["open_time"].iloc[-100:].reset_index(drop=True)
+    res = backtest_scan({**old, "NEWUSDT": young}, top_n=2, warmup=210, min_bars=90)
+    assert res["ok"] is True
+    assert res["coins"] == 3  # NEWUSDT dropped, panel restored to 400 days
+    assert res["days"] > 150
+
+
 def test_backtest_leverage_simulation_metrics():
     """max_lev > 1: same walk-forward but with per-coin levered notionals; the run
     must report gross exposure/liquidation stats and gross must respect the cap."""
