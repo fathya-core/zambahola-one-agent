@@ -5,6 +5,14 @@ import pytest
 from zambahola_beta.data import synthetic_klines
 
 
+@pytest.fixture(autouse=True)
+def _isolate_data_dir(tmp_path, monkeypatch):
+    """Never let tests touch the real data/ dir (ledger, auto-state, action log).
+    AppState.log() and the _save_* helpers resolve paths via ZAMBAHOLA_DATA_DIR at
+    call time, so pointing it at tmp_path isolates every test automatically."""
+    monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
+
+
 @pytest.fixture
 def klines():
     return synthetic_klines(n=3000, seed=11)
