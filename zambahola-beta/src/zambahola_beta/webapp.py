@@ -769,6 +769,19 @@ class AppState:
         stamp = time.strftime("%Y-%m-%d %H:%M")
         self.actions.append(f"[{stamp}] {msg}")
         self.actions[:] = self.actions[-100:]
+        # PERSIST to disk too: the in-memory log dies on every restart, which has
+        # repeatedly made overnight forensics impossible (why did X buy at 00:15?).
+        # Append-only JSONL, self-trimmed when it grows past ~2MB.
+        try:
+            p = _data_dir() / "actions.jsonl"
+            if p.exists() and p.stat().st_size > 2_000_000:
+                keep = p.read_text("utf-8").splitlines()[-3000:]
+                p.write_text("\n".join(keep) + "\n", "utf-8")
+            with p.open("a", encoding="utf-8") as f:
+                f.write(json.dumps({"t": time.strftime("%Y-%m-%d %H:%M:%S"),
+                                    "msg": msg}, ensure_ascii=False) + "\n")
+        except Exception:  # noqa: BLE001
+            pass
 
     def record_equity(self, equity: float) -> None:
         """Append an account-value point (throttled to ~1/min) and persist it."""
