@@ -33,11 +33,9 @@ def wfe(extra: dict) -> tuple[dict, float, float]:
 
 base = {"chop_dampener": True, "chop_er_window": 30}  # live config now
 variants = [
-    ("أساس (مخمد ER30 فقط)", dict(base)),
-    ("+ زخم أسبوع mom7>0", dict(base, mom7_confirm=True)),
-    ("+ خط 20 أسبوع SMA140", dict(base, weekly_sma=140)),
-    ("+ خط 14 أسبوع SMA98", dict(base, weekly_sma=98)),
-    ("+ الاثنين معاً", dict(base, mom7_confirm=True, weekly_sma=140)),
+    ("أساس (مخمد ER30)", dict(base)),
+    ("+ شورت الهابط 0.25", dict(base, allow_short=True)),
+    ("+ شورت أشد 0.15", dict(base, allow_short=True, short_consensus=0.15)),
 ]
 
 for label, extra in variants:

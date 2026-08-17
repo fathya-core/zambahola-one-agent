@@ -64,6 +64,7 @@ def backtest_scan(
     chop_er_window: int = 20,
     mom7_confirm: bool = False,
     weekly_sma: int = 0,
+    leader_fallback: float = 0.0,
 ) -> dict:
     frames = {s: df for s, df in frames.items() if len(df) >= min_bars}
     if len(frames) < 2:
@@ -246,6 +247,19 @@ def backtest_scan(
                         c = cap * min(1.0, cap_vol_ref / vmap[n])
                     if w[n] > c:
                         w[n] = c
+
+        # LEADER FALLBACK: when the alt screen leaves part of the risk budget idle
+        # (filters rejected everything / caps trimmed), deploy that idle slice into
+        # the LEADER itself if the leader passes its own trend gate. Leader-led
+        # bounce weeks are exactly when no alt qualifies yet BTC trends — pure cash
+        # there is dead weight, and the leader is the most liquid trend available.
+        if leader_fallback > 0 and leader in names:
+            lc = btc_cons.iloc[t] if btc_cons is not None else float("nan")
+            lm3 = mom30[leader].iloc[t]
+            if not pd.isna(lc) and not pd.isna(lm3) and float(lc) >= 0.6 and float(lm3) > 0:
+                idle = eff_total - sum(w.values())
+                if idle > 0.01:
+                    w[leader] = w.get(leader, 0.0) + idle * leader_fallback
 
         # SHORT book: short the strongest downtrends; budget grows as BTC weakens
         if allow_short:
