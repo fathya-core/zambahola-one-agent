@@ -421,7 +421,8 @@ small{color:var(--mut)}
 </div></div>
 
 <div class="card"><div class="flex"><b>🔭 مسح السوق — أقوى الاتجاهات</b><span class="sw"><small id="scanned"></small></span></div>
-<div id="market" class="sub" style="margin-top:8px">جارٍ مسح السوق…</div></div>
+<div id="market" class="sub" style="margin-top:8px">جارٍ مسح السوق…</div>
+<div id="whynot" class="sub" style="margin-top:8px"></div></div>
 
 <div id="assets" class="row"></div>
 
@@ -517,6 +518,10 @@ function render(s){
  if(s.signal&&s.signal.gross_exposure!=null)h+='<div class="k" style="margin-top:6px">الرافعة: يقترحها المحرك لكل عملة (تقلّب + قناعة + وضع السوق + أمان التصفية)؛ ✋ = رافعة يدوية منك · 💪 = ≥×5. '+(s.live?'التنفيذ الحالي spot = ×1 (استشارية)؛ تفعيلها الفعلي يتطلّب حساب فيوتشرز.':'')+'</div>';
  $("market").innerHTML=h+'</table>';}
  else $("market").textContent="السوق كله هابط الآن — البقاء نقداً هو القرار الصحيح (حماية من الخسارة).";
+ {const rj=(s.rejections||[]).filter(x=>(x.score||0)>0);const el=$("whynot");
+  if(el){if(rj.length){let wh='<b>🚷 لماذا لا يشتريها؟</b> <small class="k">(أقوى المرفوضين والبوابة التي صدّتهم)</small><table style="margin-top:4px"><tr><th>العملة</th><th>نقاط</th><th>السبب</th></tr>';
+   for(const x of rj.slice(0,8)){wh+=`<tr><td><b>${(x.symbol||'').replace('USDT','')}</b></td><td>${x.score!=null?x.score.toFixed(2):'—'}</td><td>${x.why||''}</td></tr>`;}
+   el.innerHTML=wh+'</table>';}else el.textContent='';}}
  const a=$("assets");a.innerHTML="";
  const rs=s.signal?s.signal.reasons:{};
  for(const sym in rs){const r=rs[sym];if((r.target_weight||0)<=0)continue;const pct=Math.round((r.trend_consensus||0)*100);
@@ -1858,7 +1863,11 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
             for s, p in prices.items() if p > 0)
         if _eq > 0:
             eff_budget = min(eff_budget, round(_eq, 2))
-    state.log(f"{net} (ميزانية ${eff_budget:g})")
+    # honest sizing: show the $ actually planned this cycle (regime-scaled), not just
+    # the budget cap — "خطة شراء 2 (ميزانية $2600)" that deploys $382 reads like a bug
+    buy_usd = sum(o.usd for o in plan.orders if o.side == "BUY")
+    sizing = f"نشر مخطط ${buy_usd:,.0f} من سقف ${eff_budget:g}" if buy_usd else f"ميزانية ${eff_budget:g}"
+    state.log(f"{net} ({sizing} · النظام {sig.get('regime', 0.0):.2f})")
     ranked_map = {r["symbol"]: r for r in sig.get("ranked", [])}
     placed = forced
     buy_fills = 0
@@ -2438,6 +2447,7 @@ def make_handler(cfg: AppConfig, state: AppState):
                     "scanned": state.signal.get("scanned") if state.signal else None,
                     "regime": state.signal.get("regime") if state.signal else None,
                     "ranked": state.signal.get("ranked") if state.signal else None,
+                    "rejections": state.signal.get("rejections") if state.signal else None,
                     "live": cfg.live,
                     "margin": cfg.margin,
                     "mode": cfg.mode,

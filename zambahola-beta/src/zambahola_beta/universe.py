@@ -417,9 +417,10 @@ def scan(
     # small live book its slice can't even fill). Drop full picks scoring below
     # min_score_frac x the best full score — hold cash instead. Long-basket A/B
     # (4.4y, 20 coins): +173%->+179% return, dd -41%->-40%, WFE ~2.0 at 0.30.
+    floor_val = 0.0
     if min_score_frac > 0 and full:
-        floor = min_score_frac * max(s["score"] for s in full)
-        full = [s for s in full if s["score"] >= floor]
+        floor_val = min_score_frac * max(s["score"] for s in full)
+        full = [s for s in full if s["score"] >= floor_val]
     for s in full:
         s["_starter"] = False
 
@@ -456,6 +457,7 @@ def scan(
     # build a diversified shortlist a bit longer than top_n (grace zone for held)
     shortlist_n = top_n + (hold_buffer if held else 0)
     diversified: list[dict] = []
+    corr_skipped: set[str] = set()
     for s in eligible:
         if len(diversified) >= shortlist_n:
             break
@@ -471,6 +473,7 @@ def scan(
                     too_corr = True
                     break
             if too_corr:
+                corr_skipped.add(s["symbol"])
                 continue
         diversified.append(s)
 
@@ -555,6 +558,41 @@ def scan(
                 for sym in leverage:
                     leverage[sym] = max(1.0, round(leverage[sym] * scale, 1))
 
+    # WHY-NOT report: for every scored coin that got no allocation, name the FIRST
+    # decisive gate that rejected it. This is pure observability (no strategy change):
+    # it answers "the top gainer is flying, why didn't you buy it?" with the exact
+    # tested rule that said no, instead of leaving the operator guessing.
+    def _why_not(s: dict) -> str:
+        dd = s["dd_high"] * 100
+        if s["symbol"] in banned:
+            return "محظورة مؤقتاً (تبريد وقف/حظر يدوي)"
+        if s["stopped"]:
+            return f"هابطة {abs(dd):.0f}% من قمتها (وقف الدخول)"
+        if s["consensus"] < min_consensus:
+            return f"توافق ترند ضعيف ({s['consensus']:.2f})"
+        if s["score"] <= 0:
+            return "نقاط ≤ صفر (لا ترند صافي)"
+        if s["vol"] < min_vol:
+            return "تذبذب شبه معدوم (مستقرة/مربوطة)"
+        if s["mom30"] <= 0:
+            return f"زخم 30 يوم سالب ({s['mom30'] * 100:+.0f}%)"
+        if s["dd_high"] <= -abs(entry_max_dd):
+            return f"بعيدة {abs(dd):.0f}% عن قمتها (حد الدخول {abs(entry_max_dd) * 100:.0f}%)"
+        if not _not_pump(s):
+            return (f"فلتر المضخة: قفزة يوم {s.get('ret1d', 0.0) * 100:+.0f}% "
+                    f"على قاعدة {s.get('base_prior', 0.0) * 100:+.0f}%")
+        if floor_val > 0 and s["score"] < floor_val:
+            return f"تحت أرضية القناعة ({s['score']:.2f} < {floor_val:.2f})"
+        if s["symbol"] in corr_skipped:
+            return "مرتبطة بمركز مُختار (قاعدة التنويع)"
+        return "خارج المقاعد المتاحة (نقاط أقل من المختارين)"
+
+    rejections = [
+        {"symbol": s["symbol"], "score": s["score"], "why": _why_not(s)}
+        for s in sorted(scored, key=lambda s: s["score"], reverse=True)
+        if s["symbol"] not in targets
+    ][:15]
+
     ranked = []
     for s in sorted(scored, key=lambda s: s["score"], reverse=True):
         if s["symbol"] in targets:
@@ -595,6 +633,7 @@ def scan(
             targets.get(sym, 0.0) * leverage.get(sym, 1.0) for sym in targets), 4),
         "cash_weight": cash,
         "ranked": ranked,
+        "rejections": rejections,
     }
 
 

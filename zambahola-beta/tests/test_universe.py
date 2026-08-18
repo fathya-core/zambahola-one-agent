@@ -68,6 +68,29 @@ def test_scan_exclude_falls_through_to_next_best():
     assert other in ex["targets"]
 
 
+def test_scan_rejections_name_the_decisive_gate():
+    """Every unfunded coin gets a WHY: banned coins say so, downtrends name the
+    weak consensus, and one-day pumps name the pump filter (observability layer
+    behind the dashboard's 'لماذا لا يشتريها؟' panel)."""
+    n = 260
+    pump = np.linspace(100.0, 112.0, n)
+    pump[-7:-1] = np.linspace(112.0, 108.0, 6)  # 6-day soft pullback (dead base)
+    pump[-1] = pump[-2] * 1.30                   # +30% single-day spike
+    frames = {
+        "TOPUSDT": _frame(np.linspace(100.0, 400.0, n)),
+        "BANUSDT": _frame(np.linspace(100.0, 300.0, n)),
+        "DOWNUSDT_X": _frame(np.linspace(300.0, 100.0, n)),
+        "PUMPXUSDT": _frame(pump),
+    }
+    res = scan(frames, top_n=4, max_total=1.0, max_correlation=1.0, min_vol=0.0,
+               exclude={"BANUSDT"}, max_spike_1d=0.10, spike_base_max=0.0)
+    why = {x["symbol"]: x["why"] for x in res["rejections"]}
+    assert "محظورة" in why["BANUSDT"]
+    assert "توافق" in why["DOWNUSDT_X"] or "زخم" in why["DOWNUSDT_X"]
+    assert "المضخة" in why["PUMPXUSDT"]
+    assert "TOPUSDT" in res["targets"] and "TOPUSDT" not in why
+
+
 def test_vol_power_shifts_weight_away_from_hypervol_coin():
     """A higher vol_power should reduce the weight share of a very volatile coin
     relative to a calmer uptrend of similar trend strength."""
