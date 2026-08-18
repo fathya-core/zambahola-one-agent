@@ -542,10 +542,12 @@ function render(s){
  $("invested").textContent=lg.invested!=null?lg.invested:0;
  $("winrate").textContent=lg.win_rate!=null?lg.win_rate+'%':'—';
  $("closed").textContent=lg.trades_closed||0;$("wins").textContent=lg.wins||0;$("losses").textContent=lg.losses||0;
- {const op=lg.open_positions||{};const ks=Object.keys(op);if(ks.length){let oh='<table><tr><th>العملة</th><th>قيمة</th><th>دخول</th><th>حالي</th><th>ربح/خسارة</th></tr>';
+ {const op=lg.open_positions||{};const ks=Object.keys(op);if(ks.length){let oh='<table><tr><th>العملة</th><th>قيمة</th><th>دخول</th><th>حالي</th><th>ربح/خسارة</th><th></th></tr>';
    for(const k of ks){const p=op[k];const u=p.upnl_usd;const uc=(u>0?'var(--up)':(u<0?'var(--down)':'var(--mut)'));const pv=(u!=null)?((u>0?'+':'')+'$'+u+' ('+(p.upnl_pct>0?'+':'')+p.upnl_pct+'%)'):'—';
-     oh+=`<tr><td><b>${k.replace('USDT','')}</b></td><td>${p.value_usd!=null?'$'+p.value_usd:'—'}</td><td>${p.avg}</td><td>${p.price!=null?p.price:'—'}</td><td style="color:${uc}">${pv}</td></tr>`;}
-   $("opentbl").innerHTML=oh+'</table>';}else $("opentbl").textContent="لا مراكز مفتوحة.";}
+     oh+=`<tr><td><b>${k.replace('USDT','')}</b></td><td>${p.value_usd!=null?'$'+p.value_usd:'—'}</td><td>${p.avg}</td><td>${p.price!=null?p.price:'—'}</td><td style="color:${uc}">${pv}</td><td><button class="sellone" data-s="${k}" style="padding:2px 10px;font-size:11px;background:#3a1d24;color:#ff8f9f;border:1px solid #67323e;border-radius:6px;cursor:pointer">بيع</button></td></tr>`;}
+   $("opentbl").innerHTML=oh+'</table>';
+   for(const b of document.querySelectorAll('#opentbl .sellone')){b.onclick=async()=>{const s=b.dataset.s;if(!confirm((LIVE?'بيع حقيقي':'بيع testnet')+' كامل مركز '+s.replace('USDT','')+' الآن؟ (مع منع إعادة شرائه 24س+)'))return;b.disabled=true;b.textContent='…';const r=await api('/api/sell','POST',{symbol:s});render(r);};}
+  }else $("opentbl").textContent="لا مراكز مفتوحة.";}
  {const rd=s.readiness;const el=$("readystat");if(rd&&rd.closed!=null){const pf=rd.profit_factor==null?'∞':rd.profit_factor.toFixed(2);
    const go=rd.ready;const clr=go?'var(--up)':(rd.verdict==='NO-GO: perf'?'var(--down)':'#f5a623');
    const badge=go?'✅ جاهز (GO)':(rd.need_more>0?('⏳ يلزم '+rd.need_more+' صفقة'):'🔴 الأداء دون العتبة');
@@ -2104,6 +2106,71 @@ def do_flatten(cfg: AppConfig, state: AppState, *, full: bool = False, cap: int 
             "remaining_value": round(remaining, 2)}
 
 
+def do_sell_symbol(cfg: AppConfig, state: AppState, symbol: str) -> dict:
+    """Manual single-position exit (dashboard button): sell the FULL wallet holding
+    of one symbol to USDT and book it like any strategy exit. The symbol is then
+    banned from re-buy for >=24h — a human kicked it out, so the very next auto
+    cycle must not walk it right back into the book."""
+    sym = (symbol or "").strip().upper()
+    if sym and not sym.endswith("USDT"):
+        sym += "USDT"
+    if not sym or sym == "USDT":
+        return {"ok": False, "error": "رمز غير صالح"}
+    try:
+        safety_gate(live=cfg.live)
+    except RuntimeError as exc:
+        return {"ok": False, "error": str(exc)}
+    # serialize with the auto/fast-guard order paths, but WAIT briefly instead of
+    # skipping: a human clicked this and expects it to happen, not "busy, retry".
+    if not _EXEC_MUTEX.acquire(timeout=15):
+        return {"ok": False, "error": "النظام مشغول بتنفيذ آخر — أعد المحاولة بعد لحظات"}
+    try:
+        client = _connect(cfg.live, cfg.margin)
+        if client is None:
+            return {"ok": False, "error": "لا مفاتيح"}
+        base = sym[:-4]
+        qty = float(client.balances().get(base, 0.0))
+        try:
+            price = float(client.all_prices().get(sym, 0.0))
+        except Exception:  # noqa: BLE001
+            price = 0.0
+        usd = qty * price
+        if qty <= 0 or usd < 5:
+            return {"ok": False, "error": f"لا رصيد قابل للبيع في {sym} (القيمة ${usd:.2f})"}
+        led = load_ledger()
+        gain = led.unrealized_gain_pct(sym, price)
+        try:
+            # exact-qty exit (no dust); quote-qty fallback like the flatten path
+            try:
+                client.market_sell_all(sym, qty)
+                amt = round(usd, 2)
+            except Exception:  # noqa: BLE001
+                amt = round(usd * SELL_MARGIN, 2)
+                client.market_order(sym, "SELL", quote_qty=amt)
+            rec = led.record("SELL", sym, amt, price)
+            pos = led.positions.get(sym)
+            if pos is not None and pos.qty > 1e-12:
+                # FULL wallet exit: any ledger remainder is stale desync (buy-fee
+                # dust), not real coins — write it off, don't leave a phantom.
+                wrote_off = pos.cost
+                pos.qty = pos.cost = pos.peak = pos.t_entry = 0.0
+                if wrote_off > 1.0:
+                    state.log(f"🧹 شطب بقايا دفترية {sym}: ${wrote_off:.2f} (فرق رسوم/غبار)")
+            append_trade({**rec, "mode": "live" if cfg.live else "testnet",
+                          "why": "بيع يدوي من اللوحة"})
+            save_ledger(led)
+        except Exception as exc:  # noqa: BLE001
+            state.log(f"✗ فشل البيع اليدوي {sym}: {exc}")
+            return {"ok": False, "error": str(exc)}
+        ban_h = max(cfg.reentry_ban_hours, 24.0)
+        _ban_symbols(state, {sym}, ban_h)
+        g_txt = f" ({'+' if gain and gain > 0 else ''}{gain:.1f}%)" if gain is not None else ""
+        state.log(f"👋 بيع يدوي {sym}: ~${amt:.2f} عند {price:g}{g_txt} — منع إعادة شرائه {ban_h:g}س")
+        return {"ok": True, "symbol": sym, "usd": amt, "price": price, "gain_pct": gain}
+    finally:
+        _EXEC_MUTEX.release()
+
+
 def _transfer_amount(free: float) -> float:
     """Transferable USDT: everything minus a 1-cent buffer, floored to cents."""
     import math
@@ -2628,6 +2695,10 @@ def make_handler(cfg: AppConfig, state: AppState):
             if self.path == "/api/flatten":
                 full = bool(self._read_json().get("full", False))
                 res = do_flatten(cfg, state, full=full)
+                do_check(cfg, state)
+                return self._send(200, {**self._state_dict(), "result": res})
+            if self.path == "/api/sell":
+                res = do_sell_symbol(cfg, state, str(self._read_json().get("symbol", "")))
                 do_check(cfg, state)
                 return self._send(200, {**self._state_dict(), "result": res})
             if self.path == "/api/margin":

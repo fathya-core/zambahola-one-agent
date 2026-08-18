@@ -498,6 +498,27 @@ def _fast_guard_env(tmp_path, monkeypatch, client):
     return wa
 
 
+def test_manual_sell_books_bans_reentry_and_requires_balance(tmp_path, monkeypatch):
+    """Dashboard single-coin sell: full exit booked in the ledger + >=24h re-buy
+    ban (the human kicked it out; auto must not re-buy it next cycle)."""
+    from zambahola_beta.ledger import Ledger, save_ledger, load_ledger
+    client = _GuardClient({"PUMPUSDT": 0.0028}, {"PUMP": 100000.0, "USDT": 10.0})
+    wa = _fast_guard_env(tmp_path, monkeypatch, client)
+    led = Ledger()
+    led.record("BUY", "PUMPUSDT", usd=300.0, price=0.00285, fee_bps=0)
+    save_ledger(led)
+    cfg = AppConfig()
+    state = AppState()
+    res = wa.do_sell_symbol(cfg, state, "pump")  # lowercase, bare base name ok
+    assert res["ok"] and res["symbol"] == "PUMPUSDT"
+    assert client.sells == ["PUMPUSDT"]
+    assert load_ledger().positions["PUMPUSDT"].qty <= 1e-9
+    assert state.sell_ban_until.get("PUMPUSDT", 0) >= time.time() + 23 * 3600
+    client.balances_map["PUMP"] = 0.0
+    res2 = wa.do_sell_symbol(cfg, state, "PUMPUSDT")
+    assert not res2["ok"]  # nothing left to sell -> clean refusal
+
+
 def test_fast_guard_sells_hard_stopped_coin_and_bans_rebuy(tmp_path, monkeypatch):
     """A coin 15% underwater must be cut by the 5-min guard (not wait for the
     hourly cycle) and re-entry banned for the stop cooldown."""
