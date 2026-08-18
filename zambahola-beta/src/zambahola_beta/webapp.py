@@ -962,6 +962,7 @@ def _scan_signal(cfg: AppConfig, *, exclude: set | None = None) -> tuple[dict, l
         "cash_weight": sc["cash_weight"],
         "candle_close": closes,
         "ranked": ranked,
+        "rejections": sc.get("rejections", []),
         "reasons": {r["symbol"]: r for r in ranked[:8]},
     }
     return sig, symbols, frames
