@@ -82,6 +82,26 @@ def test_profit_lock_not_armed_for_small_winner():
     assert led.profit_lock_exits({"XUSDT": 1.0}, 0.25, 0.12) == []
 
 
+def test_profit_floor_banks_armed_winner_before_it_turns_red():
+    """H-021 (operator preference): a coin that PEAKED >= +6% must never close
+    below +1% — the GPS pattern (+13.6% peak -> -12% stop) exits at the floor."""
+    led = Ledger()
+    led.record("BUY", "GPSUSDT", usd=200.0, price=1.0)
+    led.update_peaks({"GPSUSDT": 1.136})                    # peaked +13.6%
+    assert led.profit_floor_exits({"GPSUSDT": 1.005}, 0.06, 0.01) == ["GPSUSDT"]
+    # still well above the floor -> hold (the ratchet owns the peak zone)
+    assert led.profit_floor_exits({"GPSUSDT": 1.09}, 0.06, 0.01) == []
+
+
+def test_profit_floor_ignores_unarmed_and_disabled():
+    led = Ledger()
+    led.record("BUY", "ACEUSDT", usd=100.0, price=1.0)
+    led.update_peaks({"ACEUSDT": 1.05})                     # peaked only +5%
+    assert led.profit_floor_exits({"ACEUSDT": 0.97}, 0.06, 0.01) == []  # never armed
+    led.update_peaks({"ACEUSDT": 1.20})
+    assert led.profit_floor_exits({"ACEUSDT": 0.97}, 0.0, 0.01) == []   # arm=0 -> off
+
+
 def test_win_rate_none_when_no_closed_trades():
     led = Ledger()
     led.record("BUY", "BTCUSDT", usd=100.0, price=100.0)

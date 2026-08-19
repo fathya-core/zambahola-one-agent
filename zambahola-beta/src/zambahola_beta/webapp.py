@@ -268,6 +268,7 @@ _PERSIST_FIELDS = (
     "mode", "interval", "max_total", "universe_size", "min_quote_volume_usd", "top_n", "max_order_usd", "max_total_usd",
     "rebalance_band", "take_profit_pct", "take_profit_frac", "breaker_pct", "max_correlation",
     "stop_pct", "conviction_power", "vol_power", "cap_vol_ref", "target_vol", "profit_lock_arm", "profit_lock_giveback",
+    "profit_floor_arm", "profit_floor_lock",
     "min_hold_hours", "hard_stop_pct",
     "port_tp_arm_usd", "port_tp_arm_frac", "port_tp_giveback", "port_tp_sell_frac", "port_tp_cooldown_h",
     "max_weight", "reentry_ban_hours", "stop_cooldown_hours", "participation_cap",
@@ -706,6 +707,14 @@ class AppConfig:
     # Replaces the advisor for that coin (clamped to [1, max_lev]); the portfolio
     # gross cap protects overrides first and only trims them as a last resort.
     lev_overrides: dict = field(default_factory=dict)
+    # HARD PROFIT FLOOR (H-021, operator preference): the vol-adaptive ratchet arms
+    # at +15%, but live winners kept peaking in the 5..14% zone then round-tripping
+    # to stops (PUMP +5%->0, GPS +13.6%->-12% stop, ACE +6.9%->-4%). Once a position's
+    # PEAK gain reaches profit_floor_arm, it must never close below profit_floor_lock.
+    # Known cost (backtested, family rejected): occasionally sells a future runner
+    # early — the operator explicitly accepted that price for banked certainty.
+    profit_floor_arm: float = 0.06
+    profit_floor_lock: float = 0.01
     profit_lock_arm: float = 0.15  # arm the profit ratchet once a position is up this %
     profit_lock_giveback: float = 0.07  # FLOOR give-back; actual is vol-adaptive (7%-18%)
     min_hold_hours: float = 24.0  # anti-churn: hold a new position at least this long (rotation only)
@@ -1573,6 +1582,24 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
             if sym not in prices and sym in allp:
                 prices[sym] = allp[sym]
             state.log(f"🔒 قفل ربح {sym}: +{g:.0f}% (تراجع عن القمّة) → بيع كامل")
+    # 2a2) HARD PROFIT FLOOR (H-021, operator preference): a winner that peaked
+    # >= profit_floor_arm must not close below profit_floor_lock — bank it green.
+    if not breaker:
+        floor_syms = set(led.profit_floor_exits(allp, cfg.profit_floor_arm,
+                                                cfg.profit_floor_lock)) - lock_syms
+        for sym in floor_syms:
+            p = led.positions[sym]
+            pk = (p.peak / p.avg - 1.0) * 100 if p.avg > 0 else 0.0
+            g = led.unrealized_gain_pct(sym, allp.get(sym, 0.0)) or 0.0
+            targets[sym] = 0.0
+            lock_syms.add(sym)  # rides the same forced-exit path as the ratchet
+            if sym not in whitelist:
+                whitelist = whitelist + (sym,)
+            if sym not in prices and sym in allp:
+                prices[sym] = allp[sym]
+            state.log(f"🧯 أرضية الربح {sym}: قمة +{pk:.0f}% ثم {g:+.1f}% → بيع لحماية المكسب")
+        if floor_syms and cfg.reentry_ban_hours > 0:
+            _ban_symbols(state, floor_syms, cfg.reentry_ban_hours)
     # 2b) opportunistic profit-taking: trim winners above the take-profit threshold
     if targets:
         for sym in list(targets):
@@ -2006,6 +2033,15 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
                                    giveback_map=giveback_map):
         g = led.unrealized_gain_pct(s, allp.get(s, 0.0)) or 0.0
         reasons.setdefault(s, f"قفل ربح +{g:.0f}% (تراجع عن القمّة)")
+    # hard profit floor (H-021): peaked >= arm, fell back to the lock line -> bank
+    floor_syms: set[str] = set()
+    for s in led.profit_floor_exits(allp, cfg.profit_floor_arm, cfg.profit_floor_lock):
+        p = led.positions[s]
+        pk = (p.peak / p.avg - 1.0) * 100 if p.avg > 0 else 0.0
+        g = led.unrealized_gain_pct(s, allp.get(s, 0.0)) or 0.0
+        if s not in reasons:
+            reasons[s] = f"أرضية الربح: قمة +{pk:.0f}% ثم {g:+.1f}%"
+            floor_syms.add(s)
     if not reasons:
         save_ledger(led)  # persist the refreshed peaks for the next pass
         return {"ok": True, "sold": 0}
@@ -2017,6 +2053,9 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     if banned and cfg.stop_cooldown_hours > 0:
         _ban_symbols(state, banned, cfg.stop_cooldown_hours)
         state.log(f"🚫 منع إعادة شراء بعد الوقف السريع: {', '.join(sorted(banned))}")
+    floored = floor_syms & set(sold)
+    if floored and cfg.reentry_ban_hours > 0:
+        _ban_symbols(state, floored, cfg.reentry_ban_hours)
     save_ledger(led)
     return {"ok": True, "sold": placed}
 
@@ -2635,6 +2674,10 @@ def make_handler(cfg: AppConfig, state: AppState):
                 cfg.profit_lock_arm = max(0.05, min(2.0, float(body["profit_lock_arm"])))
             if "profit_lock_giveback" in body:
                 cfg.profit_lock_giveback = max(0.03, min(0.5, float(body["profit_lock_giveback"])))
+            if "profit_floor_arm" in body:
+                cfg.profit_floor_arm = max(0.0, min(1.0, float(body["profit_floor_arm"])))
+            if "profit_floor_lock" in body:
+                cfg.profit_floor_lock = max(-0.05, min(0.10, float(body["profit_floor_lock"])))
             _save_config(cfg)
             state.log("تحديث الإعدادات: " + json.dumps(body, ensure_ascii=False))
 

@@ -133,6 +133,29 @@ class Ledger:
                 out.append(sym)
         return out
 
+    def profit_floor_exits(self, prices: dict, arm_pct: float, floor_pct: float) -> list[str]:
+        """OPERATOR-PREFERENCE rule (H-021): a position whose PEAK gain reached
+        >= arm_pct must never close back below floor_pct — when price falls to the
+        floor, exit fully. The vol-adaptive ratchet arms at +15% and trails the
+        peak; live trading kept round-tripping winners that peaked BELOW that arm
+        (PUMP +5%->0, GPS +13.6%->-12% stop, ACE +6.9%->-4%), so the operator chose
+        to hard-bank the 6..15% zone knowing the backtested cost on big runners.
+        Disabled when arm_pct <= 0."""
+        if arm_pct <= 0:
+            return []
+        out = []
+        for sym, p in self.positions.items():
+            if p.qty <= 1e-12 or p.avg <= 0 or p.peak <= 0:
+                continue
+            px = prices.get(sym, 0.0)
+            if px <= 0:
+                continue
+            peak_gain = p.peak / p.avg - 1.0
+            gain = px / p.avg - 1.0
+            if peak_gain >= arm_pct and gain <= floor_pct:
+                out.append(sym)
+        return out
+
     def risk_exits(self, prices: dict, hard_stop_pct: float, trail_stop_pct: float,
                    stables: set | tuple = (),
                    trail_tiers: list | tuple | None = None) -> dict:

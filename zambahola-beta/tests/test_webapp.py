@@ -519,6 +519,26 @@ def test_manual_sell_books_bans_reentry_and_requires_balance(tmp_path, monkeypat
     assert not res2["ok"]  # nothing left to sell -> clean refusal
 
 
+def test_fast_guard_profit_floor_banks_green_and_bans_rebuy(tmp_path, monkeypatch):
+    """H-021: a position that peaked +12% then fell back to +0.5% must be sold
+    GREEN by the 5-min guard instead of riding down to the -12% hard stop, and
+    re-entry must be banned so the next cycle doesn't walk it right back in."""
+    from zambahola_beta.ledger import Ledger, save_ledger, load_ledger
+    client = _GuardClient({"GPSUSDT": 100.5}, {"GPS": 10.0, "USDT": 50.0})
+    wa = _fast_guard_env(tmp_path, monkeypatch, client)
+    led = Ledger()
+    led.record("BUY", "GPSUSDT", usd=1000.0, price=100.0, fee_bps=0)
+    led.update_peaks({"GPSUSDT": 112.0})  # ran to +12% overnight
+    save_ledger(led)
+    cfg = AppConfig()
+    state = AppState()
+    res = wa.do_fast_guard(cfg, state)
+    assert res["ok"] and res["sold"] == 1
+    assert client.sells == ["GPSUSDT"]
+    assert load_ledger().positions["GPSUSDT"].qty <= 1e-9
+    assert state.sell_ban_until.get("GPSUSDT", 0) > time.time()
+
+
 def test_fast_guard_sells_hard_stopped_coin_and_bans_rebuy(tmp_path, monkeypatch):
     """A coin 15% underwater must be cut by the 5-min guard (not wait for the
     hourly cycle) and re-entry banned for the stop cooldown."""
