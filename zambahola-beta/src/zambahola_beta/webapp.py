@@ -2014,10 +2014,10 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
             "rotated": True}
 
 
-@_serialized
 _PEAK_SYNC_TS: dict[str, float] = {}  # per-symbol: last time 1m highs were folded into peaks
 
 
+@_serialized
 def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     """FAST protective sweep (every ~5 min): hard-stop / trailing-stop /
     profit-lock exits only, from ONE bulk price call — no scan, no rebalance,
