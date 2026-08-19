@@ -53,6 +53,53 @@ def test_flex_rearm_guards_hours_once_per_candle_and_deployed_plan():
     assert _flex_rearm_due(**{**base, "last_rotation_ts": 0.0}) == ""
 
 
+def test_compute_pnl_neutralizes_external_deposit():
+    """A $380 deposit jumped the equity curve and painted +12% fake profit on
+    the dashboard. With the flow booked, PnL must show TRADING performance only
+    and the chart points must stay continuous through the deposit."""
+    hist = [{"t": "2026-08-19 10:00:00", "eq": 2600.0},
+            {"t": "2026-08-19 11:00:00", "eq": 2590.0},
+            {"t": "2026-08-19 12:00:00", "eq": 2975.0}]  # +380 deposit at 11:30
+    flows = [{"t": "2026-08-19 11:30:00", "usd": 380.0}]
+    naive = compute_pnl(hist)
+    assert naive["pnl_usd"] > 300  # the lie without flow accounting
+    adj = compute_pnl(hist, flows)
+    assert abs(adj["pnl_usd"] - (-5.0)) < 1e-6  # truth: 2975-380-2600
+    assert adj["points"][-1] == 2595.0  # chart continuous, no cliff
+    # withdrawal must not look like a crash either
+    wd = compute_pnl([{"t": "2026-08-19 10:00:00", "eq": 2600.0},
+                      {"t": "2026-08-19 12:00:00", "eq": 2100.0}],
+                     [{"t": "2026-08-19 11:00:00", "usd": -500.0}])
+    assert abs(wd["pnl_usd"]) < 1e-6 and wd["drawdown_pct"] == 0.0
+
+
+def test_spot_flow_detector_books_unexplained_usdt_jump(tmp_path, monkeypatch):
+    """USDT jumps $430 between samples; trades explain only $50 (one SELL) ->
+    the remaining $380 is an external deposit and must land in flows.json.
+    Tiny residues (fees/rounding) must NOT be booked."""
+    import time as _t
+
+    import zambahola_beta.webapp as wa
+    from zambahola_beta.ledger import append_trade
+    monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
+    state = AppState()
+    state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n = 1000.0, _t.time() - 300, 0
+    append_trade({"t": _t.strftime("%Y-%m-%d %H:%M:%S"), "side": "SELL",
+                  "symbol": "XUSDT", "usd": 50.0, "price": 1.0})
+    wa._detect_spot_flow(state, 1430.0)
+    flows = wa._load_flows()
+    assert len(flows) == 1 and abs(flows[0]["usd"] - 380.0) < 1.0
+    assert state.last_usdt_seen == 1430.0 and state.last_trades_n == 1
+    # fee-sized drift stays silent — and the already-counted SELL must NOT be
+    # re-counted in this second window (line-count windowing, no phantom flow)
+    wa._detect_spot_flow(state, 1428.5)
+    assert len(wa._load_flows()) == 1
+    # first sample after boot (sentinels) only baselines, never books
+    fresh = AppState()
+    wa._detect_spot_flow(fresh, 5000.0)
+    assert len(wa._load_flows()) == 1 and fresh.last_usdt_seen == 5000.0
+
+
 def test_port_tp_arm_scales_with_capital_not_stale_absolute():
     # the $2500 legacy absolute was ~5% of a $50k budget; on a $2.6k budget the
     # ratchet must arm at 5% of THAT (=$130), not demand +92% first.

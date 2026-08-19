@@ -238,6 +238,9 @@ def _save_auto(state: AppState) -> None:
             "port_tp_cooldown_until": state.port_tp_cooldown_until,
             "sell_ban_until": state.sell_ban_until,
             "flow_seen_ms": state.flow_seen_ms,
+            "last_usdt_seen": state.last_usdt_seen,
+            "last_usdt_ts": state.last_usdt_ts,
+            "last_trades_n": state.last_trades_n,
             "last_rotation_ts": state.last_rotation_ts,
             "flex_rearm_candle": state.flex_rearm_candle,
         }), "utf-8")
@@ -255,6 +258,9 @@ def _load_auto(state: AppState) -> None:
         state.pnl_peak_usd = float(d.get("pnl_peak_usd", state.pnl_peak_usd))
         state.port_tp_cooldown_until = float(d.get("port_tp_cooldown_until", state.port_tp_cooldown_until))
         state.flow_seen_ms = float(d.get("flow_seen_ms", state.flow_seen_ms))
+        state.last_usdt_seen = float(d.get("last_usdt_seen", state.last_usdt_seen))
+        state.last_usdt_ts = float(d.get("last_usdt_ts", state.last_usdt_ts))
+        state.last_trades_n = int(d.get("last_trades_n", state.last_trades_n))
         state.last_rotation_ts = float(d.get("last_rotation_ts", state.last_rotation_ts))
         state.flex_rearm_candle = str(d.get("flex_rearm_candle", state.flex_rearm_candle))
         raw = d.get("sell_ban_until")
@@ -310,9 +316,65 @@ def _load_config(cfg: AppConfig) -> None:
         cfg.max_total = 1.0
 
 
-def compute_pnl(hist: list) -> dict | None:
-    """Account value over time -> return since baseline (the actual performance)."""
+def _flows_path() -> Path:
+    return _data_dir() / "flows.json"
+
+
+_FLOWS_CACHE: dict = {"m": -1.0, "data": []}
+
+
+def _load_flows() -> list:
+    """External deposits/withdrawals ledger (cached by file mtime — the state
+    endpoint is polled every few seconds)."""
+    try:
+        p = _flows_path()
+        m = p.stat().st_mtime if p.exists() else 0.0
+        if _FLOWS_CACHE["m"] == m:
+            return _FLOWS_CACHE["data"]
+        data = json.loads(p.read_text("utf-8")) if p.exists() else []
+        _FLOWS_CACHE["m"], _FLOWS_CACHE["data"] = m, data if isinstance(data, list) else []
+        return _FLOWS_CACHE["data"]
+    except Exception:  # noqa: BLE001
+        return []
+
+
+def _append_flow(usd: float, note: str = "") -> None:
+    try:
+        flows = list(_load_flows())
+        flows.append({"t": time.strftime("%Y-%m-%d %H:%M:%S"), "usd": round(usd, 2),
+                      "note": note})
+        p = _flows_path()
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(json.dumps(flows, ensure_ascii=False, indent=1), "utf-8")
+        _FLOWS_CACHE["m"] = -1.0  # force reload
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _flow_adjusted(hist: list, flows: list | None) -> list:
+    """Equity points MINUS cumulative external flows = pure trading performance.
+    A $380 deposit must not paint +12% on the chart, and a withdrawal must not
+    look like a crash (or worse, trip the drawdown display)."""
     pts = [h for h in hist if isinstance(h, dict) and "eq" in h]
+    if not flows:
+        return pts
+    fl = sorted((str(f.get("t", "")), float(f.get("usd", 0) or 0)) for f in flows)
+    out: list = []
+    i, cum = 0, 0.0
+    for h in pts:
+        t = str(h.get("t", ""))
+        while i < len(fl) and fl[i][0] <= t:
+            cum += fl[i][1]
+            i += 1
+        out.append({"t": t, "eq": float(h["eq"]) - cum})
+    return out
+
+
+def compute_pnl(hist: list, flows: list | None = None) -> dict | None:
+    """Account value over time -> TRADING return since baseline. External
+    deposits/withdrawals (flows.json) are netted out so capital injections
+    never masquerade as profit — performance measures trading only."""
+    pts = _flow_adjusted(hist, flows)
     if not pts:
         return None
     start = float(pts[0]["eq"]) or 1.0
@@ -328,6 +390,34 @@ def compute_pnl(hist: list) -> dict | None:
         "since": pts[0].get("t", ""),
         "n": len(pts),
     }
+
+
+def _detect_spot_flow(state: "AppState", usdt_now: float) -> None:
+    """USDT balance can only change via booked trades or EXTERNAL transfers.
+    Whatever the trades file can't explain between two samples is a deposit or
+    withdrawal -> book it in flows.json (margin mode has its own transfer-API
+    detector; this covers SPOT, where the user tops up from their phone).
+
+    Trades are windowed by FILE LINE COUNT, not timestamps — a trade stamped in
+    the same second as a sample would otherwise be double-counted (or missed)
+    across two windows and book a phantom flow."""
+    now = time.time()
+    from .ledger import load_trades
+    trades = load_trades(limit=100000)
+    prev, prev_ts, prev_n = state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n
+    state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n = usdt_now, now, len(trades)
+    if prev < 0 or prev_ts <= 0 or prev_n < 0 or len(trades) < prev_n:
+        return  # first sample after boot, or trades file was reset -> re-baseline
+    traded = 0.0
+    for r in trades[prev_n:]:
+        usd = float(r.get("usd", 0) or 0)
+        traded += usd if str(r.get("side", "")).upper() == "SELL" else -usd
+    flow = (usdt_now - prev) - traded
+    if abs(flow) >= max(20.0, 0.01 * max(usdt_now, prev, 1.0)):
+        _append_flow(flow, note="auto-detected")
+        kind = "إيداع" if flow > 0 else "سحب"
+        state.log(f"💰 تدفق خارجي مكتشف: {kind} ${abs(flow):,.2f} — عُزل عن حساب الأداء (الأداء = تداول فقط)")
+        _save_auto(state)
 
 DASHBOARD_HTML = """<!doctype html><html lang="ar" dir="rtl"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -777,6 +867,9 @@ class AppState:
     port_tp_cooldown_until: float = 0.0  # park banked profit in cash until this epoch
     sell_ban_until: dict = field(default_factory=dict)  # sym -> epoch; no re-buy after forced sell
     flow_seen_ms: float = 0.0  # last processed margin-wallet transfer (external-flow detector)
+    last_usdt_seen: float = -1.0  # last sampled USDT balance (spot external-flow detector)
+    last_usdt_ts: float = 0.0  # when that sample was taken
+    last_trades_n: int = -1  # trades-file line count at that sample (windowing without timestamp ambiguity)
     last_rotation_ts: float = 0.0  # epoch of the last COMMITTED rotation (flex re-arm timing)
     flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
     lock: threading.Lock = field(default_factory=threading.Lock)
@@ -1051,6 +1144,11 @@ def do_check(cfg: AppConfig, state: AppState, *, with_portfolio: bool = False) -
     # track actual account value over time (outside the lock)
     if account.get("connected") and account.get("equity_usd") is not None:
         state.record_equity(account["equity_usd"])
+        if not cfg.margin:  # margin wallet has its own transfer-API detector
+            try:
+                _detect_spot_flow(state, float((account.get("balances") or {}).get("USDT", 0.0) or 0.0))
+            except Exception:  # noqa: BLE001
+                pass
         prices = account.get("_prices") or {}
         if prices:
             led = load_ledger()
@@ -2542,9 +2640,10 @@ def make_handler(cfg: AppConfig, state: AppState):
                     "auto_execute": state.auto_execute,
                     "auto_interval_hours": state.auto_interval_hours,
                     "last_rebalance_candle": state.last_rebalance_candle,
-                    "pnl": compute_pnl(state.equity_history),
+                    "pnl": compute_pnl(state.equity_history, _load_flows()),
                     "halted": state.halted,
-                    "drawdown_pct": _breaker_drawdown(state.equity_history),
+                    "drawdown_pct": _breaker_drawdown(
+                        _flow_adjusted(state.equity_history, _load_flows())),
                     "auto_stale": (state.auto_enabled and state.last_auto_run > 0
                                    and (time.time() - state.last_auto_run)
                                    > state.auto_interval_hours * 3600 * 1.5),
