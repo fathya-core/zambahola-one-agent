@@ -2015,6 +2015,9 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
 
 
 @_serialized
+_PEAK_SYNC_TS: dict[str, float] = {}  # per-symbol: last time 1m highs were folded into peaks
+
+
 def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     """FAST protective sweep (every ~5 min): hard-stop / trailing-stop /
     profit-lock exits only, from ONE bulk price call — no scan, no rebalance,
@@ -2045,15 +2048,21 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     # market actually traded; exits still price off the live tick.
     try:
         from .data import fetch_klines
+        now_bf = time.time()
         peak_px: dict[str, float] = {}
         for s, p in led.positions.items():
             if p.qty <= 1e-12:
                 continue
+            # first pass after boot: recover ALL highs since entry (capped 24h) —
+            # covers spikes printed while the app was down or between restarts.
+            since = _PEAK_SYNC_TS.get(s) or (p.t_entry if p.t_entry > 0 else now_bf - 480)
+            bars = int(min(1440, max(8, (now_bf - since) / 60 + 2)))
             try:
-                kl = fetch_klines(s, "1m", 8, drop_unclosed=False)
+                kl = fetch_klines(s, "1m", bars, drop_unclosed=False)
                 hi = float(kl["high"].max()) if len(kl) else 0.0
                 if hi > 0:
                     peak_px[s] = max(hi, allp.get(s, 0.0))
+                    _PEAK_SYNC_TS[s] = now_bf
             except Exception:  # noqa: BLE001
                 continue
         if peak_px:
