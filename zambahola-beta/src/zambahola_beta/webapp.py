@@ -1256,6 +1256,22 @@ def _consolidate_small_targets(targets: dict, equity_usd: float, min_usd: float,
     return drop, bumped
 
 
+def _enrich_rejections(rej, bans: dict):
+    """Stamp banned-coin rejections with the LIVE remaining ban hours, so the
+    dashboard says when the door reopens instead of a bare 'temporarily banned'."""
+    if not rej:
+        return rej
+    now = time.time()
+    out = []
+    for r in rej:
+        r2 = dict(r)
+        u = bans.get(r2.get("symbol"), 0)
+        if u > now and "محظورة" in str(r2.get("why", "")):
+            r2["why"] = f"{r2['why']} — يُفك بعد {(u - now) / 3600:.1f}س"
+        out.append(r2)
+    return out
+
+
 def _ban_symbols(state: AppState, symbols: set[str], hours: float) -> None:
     if hours <= 0 or not symbols:
         return
@@ -1737,6 +1753,10 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         if knifed:
             state.log("🔪 تجنّب سكين طايح — إلغاء دخول: " + " · ".join(knifed))
 
+    # snapshot the flex state BEFORE it may be burned below: if this rotation ends
+    # up doing NOTHING (all picks banned/gated), we hand the flex back untouched.
+    with state.lock:
+        _prev_flex_candle = state.flex_rearm_candle
     # FLEX ROTATION RE-ARM: once per candle, when intraday exits left most of the
     # day's planned deployment sitting in cash, re-open the gate so the idle budget
     # rotates into guard-passing alternates instead of waiting for tomorrow's candle.
@@ -1813,6 +1833,7 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     # the gate re-arms so the budget rotates into alternates instead of idling a day)
     with state.lock:
         prev_rotation_candle = state.last_rebalance_candle
+        prev_rotation_ts = state.last_rotation_ts
     if sig_as_of:
         with state.lock:
             state.last_rebalance_candle = sig_as_of
@@ -1873,6 +1894,17 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
                 if balances.get(s[:-4] if s.endswith("USDT") else s, 0) * allp.get(s, 0) * SELL_MARGIN < 10]
         if dust:
             parts.append(f"غبار تحت $10: {', '.join(dust)}")
+        # NOTHING happened: give the candle (and any spent flex) back, so when a
+        # ban/cooldown lifts LATER TODAY the hourly cycle rotates the idle cash in
+        # instead of sleeping until tomorrow's candle. Re-checking an empty plan
+        # hourly is free — churn needs orders, and this path proved there are none.
+        if rotate and sig_as_of and not breaker:
+            with state.lock:
+                state.last_rebalance_candle = prev_rotation_candle
+                state.last_rotation_ts = prev_rotation_ts
+                state.flex_rearm_candle = _prev_flex_candle
+            _save_auto(state)
+            parts.append("البوابة تبقى مفتوحة — سيعاد التدوير خلال اليوم إذا فُتحت فرصة")
         state.log("لا أوامر — " + (" · ".join(parts) if parts else "المحفظة مطابقة للأهداف"))
         return {"ok": True, "orders": 0, "buys": 0, "sells": 0}
     if not plan.orders:
@@ -2487,7 +2519,13 @@ def make_handler(cfg: AppConfig, state: AppState):
                     "scanned": state.signal.get("scanned") if state.signal else None,
                     "regime": state.signal.get("regime") if state.signal else None,
                     "ranked": state.signal.get("ranked") if state.signal else None,
-                    "rejections": state.signal.get("rejections") if state.signal else None,
+                    "rejections": _enrich_rejections(
+                        state.signal.get("rejections") if state.signal else None,
+                        state.sell_ban_until),
+                    "bans": {s: round((u - time.time()) / 3600, 1)
+                             for s, u in state.sell_ban_until.items() if u > time.time()},
+                    "profit_floor_arm": cfg.profit_floor_arm,
+                    "profit_floor_lock": cfg.profit_floor_lock,
                     "live": cfg.live,
                     "margin": cfg.margin,
                     "mode": cfg.mode,
@@ -2755,6 +2793,24 @@ def make_handler(cfg: AppConfig, state: AppState):
                 res = do_sell_symbol(cfg, state, str(self._read_json().get("symbol", "")))
                 do_check(cfg, state)
                 return self._send(200, {**self._state_dict(), "result": res})
+            if self.path == "/api/unban":
+                body = self._read_json()
+                sym = str(body.get("symbol", "")).strip().upper()
+                if sym and not sym.endswith("USDT"):
+                    sym += "USDT"
+                removed: list = []
+                with state.lock:
+                    if body.get("all"):
+                        removed = [s for s, u in state.sell_ban_until.items()
+                                   if u > time.time()]
+                        state.sell_ban_until.clear()
+                    elif sym in state.sell_ban_until:
+                        del state.sell_ban_until[sym]
+                        removed = [sym]
+                if removed:
+                    _save_auto(state)
+                    state.log("🔓 أمر مشغّل: فك الحظر عن " + "، ".join(sorted(removed)))
+                return self._send(200, {**self._state_dict(), "unbanned": removed})
             if self.path == "/api/margin":
                 res = do_margin_switch(cfg, state, on=bool(self._read_json().get("on")))
                 do_check(cfg, state)

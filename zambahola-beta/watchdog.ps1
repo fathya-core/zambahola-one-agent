@@ -16,6 +16,18 @@ $Root = $PSScriptRoot
 $Py = Join-Path $Root ".venv\Scripts\python.exe"
 $env:PYTHONIOENCODING = "utf-8"
 
+# SINGLE WATCHDOG GUARD: a named OS mutex means N launched windows -> exactly 1
+# live watchdog. Without this, every live.ps1 double-click stacked ANOTHER loop
+# (4 were found running at once), each racing to spawn pythons on slow startups.
+try {
+    $script:WdMutex = New-Object System.Threading.Mutex($false, "Global\ZambaholaWatchdog$Port")
+    if (-not $script:WdMutex.WaitOne(0)) {
+        Write-Host "watchdog already running for :$Port -> exiting (no duplicate)" -ForegroundColor Yellow
+        Start-Sleep -Seconds 3
+        exit
+    }
+} catch { }  # mutex unavailable (odd session) -> proceed; port guard still protects
+
 # --- keep the machine awake (AC + DC) ---
 try { powercfg /change standby-timeout-ac 0 | Out-Null; powercfg /change standby-timeout-dc 0 | Out-Null } catch {}
 Add-Type @"
