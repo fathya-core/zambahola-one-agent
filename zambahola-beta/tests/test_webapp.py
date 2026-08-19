@@ -491,10 +491,18 @@ class _GuardClient:
                 "cummulativeQuoteQty": str(wallet_qty * px), "status": "FILLED"}
 
 
-def _fast_guard_env(tmp_path, monkeypatch, client):
+def _fast_guard_env(tmp_path, monkeypatch, client, klines=None):
+    import zambahola_beta.data as data_mod
     import zambahola_beta.webapp as wa
     monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
     monkeypatch.setattr(wa, "_connect", lambda live, margin=False: client)
+
+    def _kl(symbol, interval="1m", total=8, **kw):
+        if klines and symbol in klines:
+            return klines[symbol]
+        raise RuntimeError("no klines in test (network blocked)")
+
+    monkeypatch.setattr(data_mod, "fetch_klines", _kl)
     return wa
 
 
@@ -537,6 +545,25 @@ def test_fast_guard_profit_floor_banks_green_and_bans_rebuy(tmp_path, monkeypatc
     assert client.sells == ["GPSUSDT"]
     assert load_ledger().positions["GPSUSDT"].qty <= 1e-9
     assert state.sell_ban_until.get("GPSUSDT", 0) > time.time()
+
+
+def test_fast_guard_arms_floor_from_kline_high_between_samples(tmp_path, monkeypatch):
+    """THE sampling-gap flaw: price spikes to +8% and round-trips BETWEEN two
+    5-min guard passes. Sampled ticker never sees the high — but the 1m kline
+    backfill must record it, arm the floor, and bank the position at +0.5%
+    instead of letting the peak evaporate to a -12% stop."""
+    import pandas as pd
+    from zambahola_beta.ledger import Ledger, save_ledger, load_ledger
+    spike = pd.DataFrame({"high": [100.2, 108.0, 100.9]})  # the unseen +8% print
+    client = _GuardClient({"GPSUSDT": 100.5}, {"GPS": 10.0, "USDT": 50.0})
+    wa = _fast_guard_env(tmp_path, monkeypatch, client, klines={"GPSUSDT": spike})
+    led = Ledger()
+    led.record("BUY", "GPSUSDT", usd=1000.0, price=100.0, fee_bps=0)
+    save_ledger(led)  # peak still = entry: the ticker never sampled the spike
+    res = wa.do_fast_guard(AppConfig(), AppState())
+    assert res["ok"] and res["sold"] == 1
+    assert client.sells == ["GPSUSDT"]
+    assert load_ledger().positions["GPSUSDT"].qty <= 1e-9
 
 
 def test_fast_guard_sells_hard_stopped_coin_and_bans_rebuy(tmp_path, monkeypatch):

@@ -2036,6 +2036,30 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
     led.update_peaks(allp)
+    # TRUE-PEAK BACKFILL: sampling the ticker every ~5 min systematically misses
+    # the real high printed BETWEEN passes (measured live on a QUIET day: kline
+    # high +1.53% vs recorded peak +1.23%). On a spike day a coin can touch the
+    # +6% floor-arm zone and round-trip inside one gap — the floor/ratchet would
+    # never arm and the peak "evaporates" (the exact pattern that burned GPS).
+    # Pull the last few 1m highs per held coin so peak memory reflects what the
+    # market actually traded; exits still price off the live tick.
+    try:
+        from .data import fetch_klines
+        peak_px: dict[str, float] = {}
+        for s, p in led.positions.items():
+            if p.qty <= 1e-12:
+                continue
+            try:
+                kl = fetch_klines(s, "1m", 8, drop_unclosed=False)
+                hi = float(kl["high"].max()) if len(kl) else 0.0
+                if hi > 0:
+                    peak_px[s] = max(hi, allp.get(s, 0.0))
+            except Exception:  # noqa: BLE001
+                continue
+        if peak_px:
+            led.update_peaks(peak_px)
+    except Exception:  # noqa: BLE001
+        pass
     from .universe import _STABLES
     tiers = _TRAIL_TIERS if cfg.progressive_trail else None
     exits = led.risk_exits(allp, cfg.hard_stop_pct, cfg.stop_pct, stables=_STABLES,
