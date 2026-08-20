@@ -1811,7 +1811,11 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     drop_exit_syms: set[str] = set()
     if not breaker:
         book = set(sig.get("targets", {}))
-        held_syms = {s for s, p in led.positions.items() if p.qty > 1e-12}
+        # sub-notional crumbs (e.g. the $0.25 ETH left by a full exit) are NOT
+        # positions: the exchange refuses to sell them (<$10), so "cleaning" them
+        # every hour just spams the log with a sell that can never happen.
+        held_syms = {s for s, p in led.positions.items()
+                     if p.qty > 1e-12 and p.qty * allp.get(s, 0.0) >= MIN_NOTIONAL_USD}
         drop_exit_syms = _book_drop_exits(held_syms, book, lock_syms | risk_exit_syms)
         for s in drop_exit_syms:
             targets[s] = 0.0
