@@ -605,6 +605,28 @@ def test_fast_guard_fills_tranche_on_dip_and_at_deadline(tmp_path, monkeypatch):
     assert led2.positions["BBBUSDT"].qty > 100.0 + 1e-9
 
 
+def test_fast_guard_fills_tranche_on_1m_wick_between_passes(tmp_path, monkeypatch):
+    """Resting-limit semantics: a wick that touched the dip limit BETWEEN 5-min
+    passes must fill the tranche even though the live ticker already bounced
+    (MET touched 0.20632 and bounced; the ticker-only check missed it)."""
+    from zambahola_beta.ledger import Ledger, save_ledger
+    client = _GuardClient({"WICKUSDT": 1.00}, {"WICK": 100.0, "USDT": 500.0})
+    klines = {"WICKUSDT": pd.DataFrame({
+        "open": [1.0] * 8, "high": [1.01] * 8,
+        "low": [1.0] * 7 + [0.96],   # one wick under the 0.97 limit
+        "close": [1.0] * 8, "open_time": range(8)})}
+    wa = _fast_guard_env(tmp_path, monkeypatch, client, klines=klines)
+    led = Ledger()
+    led.record("BUY", "WICKUSDT", usd=100.0, price=1.0, fee_bps=0)
+    save_ledger(led)
+    state = AppState()
+    state.pending_tranches = {
+        "WICKUSDT": {"usd": 100.0, "limit": 0.97, "deadline": time.time() + 9999}}
+    res = wa.do_fast_guard(AppConfig(), state)
+    assert res["ok"] and client.buys == ["WICKUSDT"]
+    assert state.pending_tranches == {}
+
+
 def test_fast_guard_cancels_tranche_for_exited_or_banned_coin(tmp_path, monkeypatch):
     """No dip-buying ghosts: a tranche whose position is gone (stopped out) or
     whose symbol is banned gets CANCELLED, never filled — even if the dip limit

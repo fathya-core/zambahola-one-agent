@@ -2261,6 +2261,16 @@ def _process_tranches(cfg: AppConfig, state: AppState, client, led, allp: dict) 
         if px <= 0:
             continue
         hit = px <= float(tr["limit"])
+        if not hit:
+            # the study's fill semantics are a RESTING limit order: any touch of
+            # the level fills (bar LOWS). Sampling the ticker every 5 min missed
+            # MET's first wick to its limit — check the 1m lows between passes.
+            try:
+                from .data import fetch_klines
+                kl = fetch_klines(sym, "1m", 8, drop_unclosed=False)
+                hit = bool(len(kl)) and float(kl["low"].min()) <= float(tr["limit"])
+            except Exception:  # noqa: BLE001 -- no kline data, keep ticker verdict
+                pass
         due = time.time() >= float(tr["deadline"])
         if not (hit or due):
             continue
