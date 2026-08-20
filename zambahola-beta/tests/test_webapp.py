@@ -515,12 +515,13 @@ def test_platform_limit_error_matcher():
 
 
 class _GuardClient:
-    """Minimal client for do_fast_guard: prices + balances + full-fill sells."""
+    """Minimal client for do_fast_guard: prices + balances + full-fill orders."""
 
     def __init__(self, prices, balances):
         self._prices = prices
         self.balances_map = balances
         self.sells: list[str] = []
+        self.buys: list[str] = []
 
     def sync_time(self):
         pass
@@ -537,6 +538,13 @@ class _GuardClient:
         return {"executedQty": str(wallet_qty),
                 "cummulativeQuoteQty": str(wallet_qty * px), "status": "FILLED"}
 
+    def market_order(self, symbol, side, quote_qty=None, **kw):
+        assert side == "BUY", "guard client only market-buys (tranches)"
+        self.buys.append(symbol)
+        px = self._prices[symbol]
+        return {"executedQty": str(quote_qty / px),
+                "cummulativeQuoteQty": str(quote_qty), "status": "FILLED"}
+
 
 def _fast_guard_env(tmp_path, monkeypatch, client, klines=None):
     import zambahola_beta.data as data_mod
@@ -551,6 +559,73 @@ def _fast_guard_env(tmp_path, monkeypatch, client, klines=None):
 
     monkeypatch.setattr(data_mod, "fetch_klines", _kl)
     return wa
+
+
+def test_stage_split_partitions_only_big_day_entries():
+    """H-022: entries after a >=+10% signal day are split (half now, half on a
+    -3% dip limit); ordinary entries, tiny orders, and disabled staging stay
+    all-in exactly as backtested."""
+    import zambahola_beta.webapp as wa
+    cfg = AppConfig()
+    now_usd, tr = wa._stage_split(600.0, 0.12, 2.0, cfg)
+    assert now_usd == 300.0 and tr is not None and tr["usd"] == 300.0
+    assert abs(tr["limit"] - 2.0 * 0.97) < 1e-9
+    assert tr["deadline"] > time.time() + 11 * 3600
+    # ordinary day -> evidence scope says all-in
+    assert wa._stage_split(600.0, 0.05, 2.0, cfg) == (600.0, None)
+    # too small to make two valid exchange orders -> all-in
+    assert wa._stage_split(20.0, 0.15, 2.0, cfg)[1] is None
+    # disabled -> all-in
+    cfg.staged_entry = False
+    assert wa._stage_split(600.0, 0.15, 2.0, cfg)[1] is None
+
+
+def test_fast_guard_fills_tranche_on_dip_and_at_deadline(tmp_path, monkeypatch):
+    """The rested half must fill when price touches the dip limit AND complete
+    at market once the deadline passes — both booked in the ledger, tranche
+    cleared either way."""
+    from zambahola_beta.ledger import Ledger, load_ledger, save_ledger
+    client = _GuardClient({"AAAUSDT": 0.97, "BBBUSDT": 1.02},
+                          {"AAA": 100.0, "BBB": 100.0, "USDT": 500.0})
+    wa = _fast_guard_env(tmp_path, monkeypatch, client)
+    led = Ledger()
+    led.record("BUY", "AAAUSDT", usd=100.0, price=1.0, fee_bps=0)
+    led.record("BUY", "BBBUSDT", usd=100.0, price=1.0, fee_bps=0)
+    save_ledger(led)
+    state = AppState()
+    state.pending_tranches = {
+        "AAAUSDT": {"usd": 100.0, "limit": 0.97, "deadline": time.time() + 9999},  # dip touched
+        "BBBUSDT": {"usd": 100.0, "limit": 0.90, "deadline": time.time() - 1},     # deadline hit
+    }
+    res = wa.do_fast_guard(AppConfig(), state)
+    assert res["ok"] and sorted(client.buys) == ["AAAUSDT", "BBBUSDT"]
+    assert state.pending_tranches == {}
+    led2 = load_ledger()
+    assert led2.positions["AAAUSDT"].qty > 100.0 + 1e-9  # entry 100 + tranche fill
+    assert led2.positions["BBBUSDT"].qty > 100.0 + 1e-9
+
+
+def test_fast_guard_cancels_tranche_for_exited_or_banned_coin(tmp_path, monkeypatch):
+    """No dip-buying ghosts: a tranche whose position is gone (stopped out) or
+    whose symbol is banned gets CANCELLED, never filled — even if the dip limit
+    is touched."""
+    from zambahola_beta.ledger import Ledger, save_ledger
+    client = _GuardClient({"HOLDUSDT": 1.0, "GONEUSDT": 0.50, "BANUSDT": 0.98},
+                          {"HOLD": 100.0, "BAN": 100.0, "USDT": 500.0})
+    wa = _fast_guard_env(tmp_path, monkeypatch, client)
+    led = Ledger()
+    led.record("BUY", "HOLDUSDT", usd=100.0, price=1.0, fee_bps=0)
+    led.record("BUY", "BANUSDT", usd=100.0, price=1.0, fee_bps=0)
+    save_ledger(led)
+    state = AppState()
+    state.sell_ban_until = {"BANUSDT": time.time() + 3600}
+    state.pending_tranches = {
+        "GONEUSDT": {"usd": 50.0, "limit": 0.60, "deadline": time.time() + 9999},  # position gone
+        "BANUSDT": {"usd": 50.0, "limit": 0.99, "deadline": time.time() + 9999},   # banned, dip touched
+    }
+    res = wa.do_fast_guard(AppConfig(), state)
+    assert res["ok"] and client.buys == []
+    assert state.pending_tranches == {}
 
 
 def test_manual_sell_books_bans_reentry_and_requires_balance(tmp_path, monkeypatch):

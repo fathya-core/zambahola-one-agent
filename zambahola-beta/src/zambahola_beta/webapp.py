@@ -243,6 +243,7 @@ def _save_auto(state: AppState) -> None:
             "last_trades_n": state.last_trades_n,
             "last_rotation_ts": state.last_rotation_ts,
             "flex_rearm_candle": state.flex_rearm_candle,
+            "pending_tranches": state.pending_tranches,
         }), "utf-8")
     except Exception:  # noqa: BLE001
         pass
@@ -263,6 +264,10 @@ def _load_auto(state: AppState) -> None:
         state.last_trades_n = int(d.get("last_trades_n", state.last_trades_n))
         state.last_rotation_ts = float(d.get("last_rotation_ts", state.last_rotation_ts))
         state.flex_rearm_candle = str(d.get("flex_rearm_candle", state.flex_rearm_candle))
+        tr = d.get("pending_tranches")
+        if isinstance(tr, dict):
+            state.pending_tranches = {str(k): dict(v) for k, v in tr.items()
+                                      if isinstance(v, dict)}
         raw = d.get("sell_ban_until")
         if isinstance(raw, dict):
             state.sell_ban_until = {str(k): float(v) for k, v in raw.items()}
@@ -282,6 +287,7 @@ _PERSIST_FIELDS = (
     "starter_frac", "starter_max_vol", "starter_min_mom30", "starter_regime_min",
     "max_entry_gap_pct", "entry_quality_dd_penalty", "entry_max_dd",
     "max_spike_1d", "spike_base_max", "min_score_frac", "chop_dampener",
+    "staged_entry", "stage_frac", "stage_dip", "stage_wait_h", "stage_min_gain",
     "max_lev", "lev_target_vol", "lev_gross_cap", "lev_overrides",
     "flex_rearm", "flex_rearm_frac", "flex_rearm_min_hours",
     "margin",
@@ -782,6 +788,19 @@ class AppConfig:
     # trendless (ER<0.25) — momentum whipsaws in chop even when trend/breadth look ok.
     # A/B 4.4y: Sharpe 1.05->1.22, DD -47->-40, return +349->+437 at less exposure.
     chop_dampener: bool = True
+    # STAGED ENTRY (H-022): a 00:00 UTC rotation buys the CLOSE of the signal day —
+    # after a big day (>=+10%) that close is a local top: measured on 71 real signal
+    # days (1h bars, 30 coins), the next 12h dipped a median -4.5%; a -3% limit
+    # filled 70% of the time and beat all-in-at-close in 76% of cases (+0.33pp avg).
+    # So: fill (1-stage_frac) at rotation, rest waits on a dip limit the fast guard
+    # executes — or completes at market after stage_wait_h (never miss the position).
+    # Scope-limited to the measured evidence: only entries whose signal day gained
+    # >= stage_min_gain are staged; ordinary entries stay all-in as backtested.
+    staged_entry: bool = True
+    stage_frac: float = 0.5
+    stage_dip: float = 0.03
+    stage_wait_h: float = 12.0
+    stage_min_gain: float = 0.10
     # PER-COIN LEVERAGE ADVISOR (x1..x max_lev): computed per pick from vol budget x
     # conviction x (soft) regime with a hard liquidation-safety cap (see
     # suggest_leverage). Long-basket A/B (4.4y, 20bps + funding + liquidation sim):
@@ -872,6 +891,7 @@ class AppState:
     last_trades_n: int = -1  # trades-file line count at that sample (windowing without timestamp ambiguity)
     last_rotation_ts: float = 0.0  # epoch of the last COMMITTED rotation (flex re-arm timing)
     flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
+    pending_tranches: dict = field(default_factory=dict)  # sym -> {usd, limit, deadline} (staged entries, H-022)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def log(self, msg: str) -> None:
@@ -1236,6 +1256,24 @@ def _should_rotate(sig_as_of: str, last_candle: str, force: bool) -> bool:
     if not sig_as_of:  # no candle stamp -> don't block (fail open, act)
         return True
     return sig_as_of != last_candle
+
+
+def _stage_split(usd: float, ret1d: float, px: float, cfg: AppConfig) -> tuple[float, dict | None]:
+    """STAGED ENTRY split (H-022). After a big signal day (ret1d >= stage_min_gain)
+    the close is a local top — measured on 71 real signal days the next 12h dipped
+    a median -4.5%. Returns (buy_now_usd, tranche|None): the tranche rests at a
+    dip limit and the fast guard fills it (or completes at market at deadline).
+    Only splits when BOTH halves clear the exchange minimum notional."""
+    if (not cfg.staged_entry or px <= 0 or ret1d < cfg.stage_min_gain
+            or usd * cfg.stage_frac < MIN_NOTIONAL_USD * 1.1
+            or usd * (1.0 - cfg.stage_frac) < MIN_NOTIONAL_USD * 1.1):
+        return usd, None
+    rest = round(usd * cfg.stage_frac, 2)
+    return round(usd - rest, 2), {
+        "usd": rest,
+        "limit": float(f"{px * (1.0 - cfg.stage_dip):.8g}"),
+        "deadline": time.time() + cfg.stage_wait_h * 3600.0,
+    }
 
 
 def _flex_rearm_due(now_ts: float, last_rotation_ts: float, flex_used_candle: str,
@@ -1937,6 +1975,14 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
             state.last_rebalance_candle = sig_as_of
             state.last_rotation_ts = time.time()
         _save_auto(state)
+    # a NEW rotation replans everything: stale dip tranches from the previous plan
+    # die here (the fresh plan re-stages its own gaps — no double-buying old levels)
+    if state.pending_tranches:
+        with state.lock:
+            _n_tr = len(state.pending_tranches)
+            state.pending_tranches.clear()
+        _save_auto(state)
+        state.log(f"♻️ تدوير جديد — أُلغيت {_n_tr} شريحة معلقة (الخطة الجديدة تُدرّج فجواتها بنفسها)")
 
     from .universe import last_volumes
     limits = RiskLimits(max_order_usd=cfg.max_order_usd, max_total_usd=cfg.max_total_usd,
@@ -2030,6 +2076,7 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     placed = forced
     buy_fills = 0
     platform_fails = 0
+    staged_any = False
     stop_banned: set[str] = set()
     for o in plan.orders:
         why = _order_reason(o.symbol, o.side, targets, ranked_map)
@@ -2048,7 +2095,20 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
                     state.log(f"⚠️ {o.symbol}: بيع الكمية الكاملة تعذّر ({exc_q}) — بيع بالقيمة (قد يترك فتاتاً)")
                     res = client.market_order(o.symbol, o.side, quote_qty=o.usd)
             else:
-                res = client.market_order(o.symbol, o.side, quote_qty=o.usd)
+                amt = o.usd
+                if o.side == "BUY":
+                    # staged entry (H-022): big-day closes are local tops — defer half
+                    # to a dip limit the fast guard fills (or completes at deadline)
+                    _r1d = float(ranked_map.get(o.symbol, {}).get("ret1d", 0.0) or 0.0)
+                    amt, _tr = _stage_split(o.usd, _r1d, px, cfg)
+                    if _tr:
+                        with state.lock:
+                            state.pending_tranches[o.symbol] = _tr
+                        staged_any = True
+                        state.log(f"⏳ دخول مرحّل {o.symbol}: ${amt:.0f} الآن + ${_tr['usd']:.0f} "
+                                  f"على غطسة -{cfg.stage_dip * 100:.0f}% (≤{_tr['limit']:.6g}) "
+                                  f"أو بالسوق بعد {cfg.stage_wait_h:g}س")
+                res = client.market_order(o.symbol, o.side, quote_qty=amt)
             side_ar = "شراء" if o.side == "BUY" else "بيع"
             # Book the ACTUAL executed fill (from the exchange response) so the ledger
             # mirrors the wallet exactly. Using the requested amount instead used to
@@ -2107,12 +2167,73 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         _ban_symbols(state, stop_banned, cfg.stop_cooldown_hours)
         days = cfg.stop_cooldown_hours / 24.0
         state.log(f"🚫 منع إعادة شراء بعد وقف الخسارة: {', '.join(sorted(stop_banned))} (~{days:g}ي)")
+    if staged_any:
+        _save_auto(state)  # persist pending tranches across restarts
     save_ledger(led)
     return {"ok": True, "orders": placed, "buys": buys, "sells": sells + forced,
             "rotated": True}
 
 
 _PEAK_SYNC_TS: dict[str, float] = {}  # per-symbol: last time 1m highs were folded into peaks
+
+
+def _process_tranches(cfg: AppConfig, state: AppState, client, led, allp: dict) -> int:
+    """Execute/cancel pending staged-entry tranches (H-022). Runs inside the
+    fast guard (~5 min): fill the rested half when price touches its dip limit,
+    complete it at market once the deadline passes, and CANCEL it when the
+    thesis is gone (position exited/banned, breaker, or profit-taking cooldown)
+    — never dip-buy a coin the system just decided to be out of. Returns the
+    number of tranches still pending."""
+    with state.lock:
+        tranches = dict(state.pending_tranches)
+    if not tranches:
+        return 0
+    changed = False
+    in_cooldown = time.time() < state.port_tp_cooldown_until
+    for sym, tr in tranches.items():
+        pos = led.positions.get(sym)
+        banned = state.sell_ban_until.get(sym, 0) > time.time()
+        gone = pos is None or pos.qty <= 1e-12
+        if gone or banned or state.halted or in_cooldown:
+            why = ("المركز خرج" if gone else
+                   "محظورة" if banned else
+                   "قاطع الدائرة" if state.halted else "تهدئة جني الربح")
+            with state.lock:
+                state.pending_tranches.pop(sym, None)
+            changed = True
+            state.log(f"🚮 إلغاء شريحة {sym}: {why} — لا شراء غطسة لعملة موقوفة")
+            continue
+        px = float(allp.get(sym, 0.0) or 0.0)
+        if px <= 0:
+            continue
+        hit = px <= float(tr["limit"])
+        due = time.time() >= float(tr["deadline"])
+        if not (hit or due):
+            continue
+        try:
+            res = client.market_order(sym, "BUY", quote_qty=float(tr["usd"]))
+            exec_qty = float(res.get("executedQty", 0) or 0)
+            quote_filled = float(res.get("cummulativeQuoteQty", 0) or 0)
+            if exec_qty > 0 and quote_filled > 0:
+                fill_px = quote_filled / exec_qty
+                rec = led.record("BUY", sym, round(quote_filled, 2), fill_px)
+                append_trade({**rec, "mode": "live" if cfg.live else "testnet",
+                              "why": "شريحة غطسة (دخول مرحّل)" if hit else "شريحة مهلة (دخول مرحّل)"})
+                state.log((f"📥 تعبئة شريحة الغطسة {sym} ${quote_filled:.0f} ✓ "
+                           f"(السعر لمس {tr['limit']:.6g})") if hit else
+                          (f"⌛ مهلة شريحة {sym} انتهت — تعبئة بالسوق ${quote_filled:.0f} ✓"))
+            else:
+                state.log(f"⚠️ شريحة {sym} لم تُنفَّذ — إلغاء بلا تسجيل")
+        except Exception as exc:  # noqa: BLE001
+            state.log(f"✗ فشل شريحة {sym}: {exc}")
+        with state.lock:
+            state.pending_tranches.pop(sym, None)
+        changed = True
+    if changed:
+        _save_auto(state)
+        save_ledger(led)
+    with state.lock:
+        return len(state.pending_tranches)
 
 
 @_serialized
@@ -2126,6 +2247,13 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     AUTO_REPAY the loan."""
     led = load_ledger()
     if not any(p.qty > 1e-12 for p in led.positions.values()):
+        if state.pending_tranches:
+            # orphaned tranches (all positions gone) -> cancel; never dip-buy ghosts
+            with state.lock:
+                n_orph = len(state.pending_tranches)
+                state.pending_tranches.clear()
+            _save_auto(state)
+            state.log(f"🚮 إلغاء {n_orph} شريحة معلقة — لا مراكز قائمة")
         return {"ok": True, "sold": 0}
     try:
         client = _connect(cfg.live, cfg.margin)
@@ -2207,6 +2335,7 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
             floor_syms.add(s)
     if not reasons:
         save_ledger(led)  # persist the refreshed peaks for the next pass
+        _process_tranches(cfg, state, client, led, allp)
         return {"ok": True, "sold": 0}
     for s, why in reasons.items():
         state.log(f"⚡ حارس سريع (5د): {why} {s} → بيع فوري")
@@ -2220,6 +2349,9 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     if floored and cfg.reentry_ban_hours > 0:
         _ban_symbols(state, floored, cfg.reentry_ban_hours)
     save_ledger(led)
+    # staged-entry tranches AFTER exits: a coin stopped/banned this pass gets its
+    # tranche cancelled here instead of dip-buying straight back into the knife
+    _process_tranches(cfg, state, client, led, allp)
     return {"ok": True, "sold": placed}
 
 
@@ -2656,6 +2788,9 @@ def make_handler(cfg: AppConfig, state: AppState):
                         state.sell_ban_until),
                     "bans": {s: round((u - time.time()) / 3600, 1)
                              for s, u in state.sell_ban_until.items() if u > time.time()},
+                    "tranches": {s: {"usd": t.get("usd"), "limit": t.get("limit"),
+                                     "mins_left": max(0, int((t.get("deadline", 0) - time.time()) / 60))}
+                                 for s, t in state.pending_tranches.items()},
                     "profit_floor_arm": cfg.profit_floor_arm,
                     "profit_floor_lock": cfg.profit_floor_lock,
                     "live": cfg.live,
@@ -2767,6 +2902,16 @@ def make_handler(cfg: AppConfig, state: AppState):
                 cfg.min_score_frac = max(0.0, min(0.9, float(body["min_score_frac"])))
             if "chop_dampener" in body:
                 cfg.chop_dampener = bool(body["chop_dampener"])
+            if "staged_entry" in body:
+                cfg.staged_entry = bool(body["staged_entry"])
+            if "stage_frac" in body:
+                cfg.stage_frac = max(0.0, min(0.8, float(body["stage_frac"])))
+            if "stage_dip" in body:
+                cfg.stage_dip = max(0.005, min(0.10, float(body["stage_dip"])))
+            if "stage_wait_h" in body:
+                cfg.stage_wait_h = max(1.0, min(24.0, float(body["stage_wait_h"])))
+            if "stage_min_gain" in body:
+                cfg.stage_min_gain = max(0.0, min(0.5, float(body["stage_min_gain"])))
             if "max_lev" in body:
                 cfg.max_lev = max(0.0, min(20.0, float(body["max_lev"])))
             if "lev_target_vol" in body:
