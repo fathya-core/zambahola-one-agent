@@ -675,28 +675,33 @@ def test_early_scout_buys_late_crossing_and_dedupes(tmp_path, monkeypatch):
     assert client.buys == ["UPUSDT"]
 
 
-def test_early_scout_respects_base_ban_and_cap(tmp_path, monkeypatch):
-    """No scout for: negative 6d base (DODO trap), banned symbols, or beyond
-    scout_max concurrent scouts per candle."""
+def test_early_scout_respects_base_ban_ceiling_and_cap(tmp_path, monkeypatch):
+    """No scout for: negative 6d base (DODO trap), banned symbols, vertical
+    runners over the pump ceiling (the close-time filter would dump them), or
+    beyond scout_max concurrent scouts per candle."""
     from zambahola_beta.ledger import load_ledger
-    client = _GuardClient({"AUSDT": 1.15, "BUSDT": 1.15, "CUSDT": 1.15, "DUSDT": 1.15},
+    client = _GuardClient({"AUSDT": 1.15, "BUSDT": 1.15, "CUSDT": 1.15,
+                           "DUSDT": 1.15, "VERTUSDT": 1.45},
                           {"USDT": 1000.0})
     wa = _scout_env(tmp_path, monkeypatch, client)
-    cfg = AppConfig(top_n=4, max_order_usd=500.0, scout_max=2)
+    cfg = AppConfig(top_n=4, max_order_usd=500.0, scout_max=2)  # max_spike_1d=0.20
     state = AppState()
     state.auto_execute = True
     state.sell_ban_until = {"BUSDT": time.time() + 3600}
     state.signal = {"as_of": "2026-08-20", "regime": 1.0,
-                    "candle_close": {s: 1.0 for s in ("AUSDT", "BUSDT", "CUSDT", "DUSDT")},
+                    "candle_close": {s: 1.0 for s in
+                                     ("AUSDT", "BUSDT", "CUSDT", "DUSDT", "VERTUSDT")},
                     "ranked": [{"symbol": "AUSDT", "base_prior": -0.05},   # dead-week pump
                                {"symbol": "BUSDT", "base_prior": 0.05},    # banned
+                               {"symbol": "VERTUSDT", "base_prior": 0.0},  # +45% > ceiling
                                {"symbol": "CUSDT", "base_prior": 0.05},
                                {"symbol": "DUSDT", "base_prior": 0.05}]}
     n = wa._early_scout(cfg, state, client, led := load_ledger(),
                         client.all_prices(), client.balances(), now_hour=20)
-    # only C and D qualify; cap=2 allows both, A (base<0) and B (ban) skipped
+    # only C and D qualify; cap=2 allows both; A (base<0), B (ban), VERT (ceiling) skipped
     assert n == 2 and sorted(client.buys) == ["CUSDT", "DUSDT"]
     assert "AUSDT" not in state.scout_candle and "BUSDT" not in state.scout_candle
+    assert "VERTUSDT" not in state.scout_candle
 
 
 def test_manual_sell_books_bans_reentry_and_requires_balance(tmp_path, monkeypatch):

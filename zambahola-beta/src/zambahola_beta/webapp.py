@@ -2312,8 +2312,15 @@ def _early_scout(cfg: AppConfig, state: AppState, client, led, allp: dict,
         px = float(allp.get(sym, 0.0) or 0.0)
         if pc <= 0 or px <= 0 or px / pc - 1.0 < cfg.scout_cross:
             continue
-        if float(r.get("base_prior", -1.0)) < 0:
+        base_prior = float(r.get("base_prior", -1.0))
+        if base_prior < 0:
             continue  # one-day pump on a dead week — the DODO trap, stay out
+        # mirror the rotation's PUMP CEILING: a vertical runner the close-time pump
+        # filter will reject anyway (e.g. BOME +46% on a flat base) must not be
+        # scouted — it would be force-dumped at 00:00 as a guaranteed fade.
+        if (cfg.max_spike_1d > 0 and px / pc - 1.0 >= cfg.max_spike_1d
+                and base_prior <= cfg.spike_base_max):
+            continue
         pos = led.positions.get(sym)
         if pos is not None and pos.qty * px > MIN_NOTIONAL_USD:
             continue  # already positioned (rotation or a prior scout)

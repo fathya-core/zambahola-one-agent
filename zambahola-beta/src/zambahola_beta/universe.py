@@ -614,6 +614,10 @@ def scan(
             "score": s["score"],
             "dd_high": s["dd_high"],
             "realized_vol_ann": s["vol"],
+            # ret1d/base_prior feed the H-022 staged-entry split and the H-023
+            # early scout — dropping them here silently disabled both features.
+            "ret1d": s.get("ret1d", 0.0),
+            "base_prior": s.get("base_prior", 0.0),
             "target_weight": targets.get(s["symbol"], 0.0),
             "lev": leverage.get(s["symbol"], 0.0),
             "lev_manual": s["symbol"] in overridden,
