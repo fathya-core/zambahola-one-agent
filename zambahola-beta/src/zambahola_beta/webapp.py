@@ -633,7 +633,8 @@ function render(s){
   <div class="k" style="margin-top:8px">الوزن الهدف: ${Math.round((r.target_weight||0)*100)}% · تقلّب: ${Math.round((r.realized_vol_ann||0)*100)}%${(r.lev&&r.lev>1)?' · رافعة مقترحة: <b style="color:var(--up)">×'+r.lev+'</b>':''}</div></div>`;}
  if(s.cash_weight!=null&&s.cash_weight>0.001)a.innerHTML+=`<div class="card"><div class="flex"><b>نقد</b><span class="sw badge b-mut">${Math.round(s.cash_weight*100)}%</span></div><div class="k" style="margin-top:8px">غير مستثمر — حماية من الهبوط</div></div>`;
  $("acctstatus").innerHTML=s.account?.connected?'<span class="badge b-up">متصل</span>':'<span class="badge b-mut">غير متصل (أضف المفاتيح)</span>';
- $("equity").textContent=s.account?.equity_usd!=null?("$"+s.account.equity_usd):"—";
+ $("equity").textContent=s.account?.managed_usd!=null?("$"+s.account.managed_usd):(s.account?.equity_usd!=null?("$"+s.account.equity_usd):"—");
+ if(s.account?.managed_usd!=null&&s.account?.equity_usd!=null&&Math.abs(s.account.equity_usd-s.account.managed_usd)>1)$("equity").title="محفظة المنصة كاملة: $"+s.account.equity_usd+" (غير مُدارة — رصيد فاوست/خارجي)";
  if(s.account?.balances){let bt=Object.entries(s.account.balances).map(([k,v])=>k+": "+v).join("  ·  ");const dc=s.account.dust_count||0,du=s.account.dust_usd||0;if(dc>0)bt+="   · غبار testnet: "+dc+" عملة (~$"+du+" غير قابلة للبيع)";$("balances").textContent=bt;$("balances").style.color="";}else{$("balances").textContent=s.account?.error||"";$("balances").style.color=s.account?.error?"var(--warn)":"";}
  $("exec").disabled=!s.account?.connected;$("exec").textContent=s.live?"⚡ نفّذ (حقيقي ⚠)":"⚡ نفّذ (testnet)";
  renderPnl(s.pnl);
@@ -1004,7 +1005,7 @@ def account_snapshot(client: BinanceSpot, assets: tuple[str, ...], *, quote: str
     return {"connected": True, "equity_usd": round(equity, 2),
             "balances": shown, "holdings_count": len(real),
             "dust_count": len(dust), "dust_usd": round(sum(v[2] for v in dust), 2),
-            "_prices": prices}
+            "_prices": prices, "_balances": dict(balances)}
 
 
 # ---------- actions ----------
@@ -1186,12 +1187,28 @@ def do_check(cfg: AppConfig, state: AppState, *, with_portfolio: bool = False) -
         if pf is not None:
             state.portfolio = pf
         state.updated = time.strftime("%Y-%m-%d %H:%M:%S")
-    # track actual account value over time (outside the lock)
+    # track the STRATEGY's capital over time (outside the lock). Performance is
+    # measured on MANAGED equity = USDT cash + ledger positions only — never the
+    # whole wallet: a testnet faucet reset (or the user's private coins on live)
+    # would otherwise print a fake +$399k "gain" on the equity curve.
     if account.get("connected") and account.get("equity_usd") is not None:
-        state.record_equity(account["equity_usd"])
+        raw_bal = account.get("_balances") or {}
+        led_eq = load_ledger()
+        mng = _managed_balances(raw_bal, led_eq)
+        prices_eq = account.get("_prices") or {}
+        managed = mng.get("USDT", 0.0)
+        for sym, p in led_eq.positions.items():
+            if p.qty > 1e-9:
+                base = sym[:-4] if sym.endswith("USDT") else sym
+                managed += mng.get(base, 0.0) * float(prices_eq.get(sym, 0.0) or 0.0)
+        account["managed_usd"] = round(managed, 2)
+        if cfg.margin:  # dedicated margin wallet ≈ managed; keep net-of-debt equity
+            state.record_equity(account["equity_usd"])
+        else:
+            state.record_equity(account["managed_usd"])
         if not cfg.margin:  # margin wallet has its own transfer-API detector
             try:
-                _detect_spot_flow(state, float((account.get("balances") or {}).get("USDT", 0.0) or 0.0))
+                _detect_spot_flow(state, float(raw_bal.get("USDT", 0.0) or 0.0))
             except Exception:  # noqa: BLE001
                 pass
         prices = account.get("_prices") or {}
@@ -1210,6 +1227,25 @@ def do_check(cfg: AppConfig, state: AppState, *, with_portfolio: bool = False) -
                               f"يبنك الرابحين إذا رجع الربح {cfg.port_tp_giveback*100:.0f}% من القمة")
                 state.pnl_peak_usd = cur_usd  # high-water mark ($) for the portfolio ratchet
                 _save_auto(state)
+
+
+def _managed_balances(balances: dict, led, *, quote: str = "USDT") -> dict:
+    """The bot manages ONLY the capital its ledger bought, plus quote cash.
+
+    A testnet faucet reset refills the wallet with hundreds of assets worth
+    ~$400k the strategy never traded (live equivalent: the user's private coins
+    in the same account). Those must be INVISIBLE to the strategy — not equity,
+    not whitelist members, not sellable inventory — or sizing balloons ~100x
+    and the plan "sells" wealth that isn't the strategy's. Clamp every base to
+    the LEDGER's quantity (wallet may hold LESS after an external withdrawal or
+    a wipe -> take the min; never more than the ledger owns)."""
+    out = {quote: float(balances.get(quote, 0.0) or 0.0)}
+    for sym, p in led.positions.items():
+        if p.qty <= 1e-9:
+            continue
+        base = sym[: -len(quote)] if sym.endswith(quote) else sym
+        out[base] = min(float(balances.get(base, 0.0) or 0.0), p.qty)
+    return out
 
 
 def _resolve_whitelist(
@@ -1597,19 +1633,10 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         except Exception as exc:  # noqa: BLE001
             state.log(f"⚠️ تعذّرت قراءة حساب المارجن ({exc}) — دورة بلا رافعة")
             use_margin = False
-    # manage: scan targets + held faucet coins in the universe + EVERY coin the
-    # strategy actually bought (ledger), even if it has since left the universe —
-    # so a stale held position still gets rotated out to cash, not abandoned.
-    ledger_syms = {s for s, p in load_ledger().positions.items() if p.qty > 1e-9}
-    whitelist = _resolve_whitelist(sig["targets"], balances, universe=universe,
-                                   ledger_syms=ledger_syms)
     try:
         allp = client.all_prices()
     except Exception:  # noqa: BLE001
         allp = {}
-    prices = {s: allp[s] for s in whitelist if s in allp and allp[s] > 0}
-    whitelist = tuple(s for s in whitelist if s in prices)
-
     targets = {s: w for s, w in sig["targets"].items()}
     if use_margin and targets:
         # REAL leverage: each pick's target notional = weight x its advised (or
@@ -1665,6 +1692,20 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
                     mstats = client.margin_stats()
                 except Exception:  # noqa: BLE001
                     pass
+    # MANAGED CAPITAL ONLY — from here on `balances` is clamped to what the
+    # LEDGER bought (+ USDT cash). The 2026-08-21 testnet faucet reset refilled
+    # the wallet with 468 assets worth $402k the strategy never traded; without
+    # this clamp the whitelist/plan sized on that wealth and would SELL faucet
+    # BTC/ETH as if they were positions (live hazard: user's own coins).
+    balances = _managed_balances(balances, led)
+    # manage: scan targets + EVERY coin the strategy actually bought (ledger),
+    # even if it has since left the universe — a stale held position still gets
+    # rotated out to cash, not abandoned. Foreign wallet coins never qualify.
+    ledger_syms = {s for s, p in led.positions.items() if p.qty > 1e-9}
+    whitelist = _resolve_whitelist(sig["targets"], balances, universe=universe,
+                                   ledger_syms=ledger_syms)
+    prices = {s: allp[s] for s in whitelist if s in allp and allp[s] > 0}
+    whitelist = tuple(s for s in whitelist if s in prices)
     # 1) circuit breaker on STRATEGY drawdown (not raw account equity): if the
     # strategy's own PnL gives back > breaker_pct of the budget from its peak,
     # flatten to cash + halt. This tracks the strategy's health directly instead
@@ -2575,10 +2616,14 @@ def do_flatten(cfg: AppConfig, state: AppState, *, full: bool = False, cap: int 
             universe = list(cfg.assets)
     uni = set(universe) if universe else None
 
-    # value-sorted sell list: held coins with a tradeable USDT pair >= min notional
+    # value-sorted sell list: LEDGER positions with a tradeable USDT pair >= min
+    # notional. Managed capital only — wallet coins the strategy never bought
+    # (faucet basket / user's private assets) are not ours to liquidate.
+    led = load_ledger()
+    managed = _managed_balances(balances, led)
     candidates = []
     remaining = 0.0
-    for base, qty in balances.items():
+    for base, qty in managed.items():
         if base == quote or qty <= 0:
             continue
         sym = f"{base}{quote}"
@@ -2594,7 +2639,6 @@ def do_flatten(cfg: AppConfig, state: AppState, *, full: bool = False, cap: int 
         remaining += usd
     candidates.sort(key=lambda x: x[1], reverse=True)
     candidates = candidates[:cap]
-    led = load_ledger()
     state.log(("♻️ بداية نظيفة: تصفية كل الأصول لـUSDT" if full else "🛑 طوارئ: تصفية المراكز لنقد")
               + f" ({len(candidates)} عملة)")
     # the KILL SWITCH means "get me out and STAY out": without pausing auto-execution
@@ -2653,15 +2697,19 @@ def do_sell_symbol(cfg: AppConfig, state: AppState, symbol: str) -> dict:
         if client is None:
             return {"ok": False, "error": "لا مفاتيح"}
         base = sym[:-4]
-        qty = float(client.balances().get(base, 0.0))
+        led = load_ledger()
+        # sell what the LEDGER owns (clamped to the wallet) — never faucet/user
+        # coins that happen to share the ticker
+        pos = led.positions.get(sym)
+        led_qty = pos.qty if pos is not None else 0.0
+        qty = min(float(client.balances().get(base, 0.0)), led_qty)
         try:
             price = float(client.all_prices().get(sym, 0.0))
         except Exception:  # noqa: BLE001
             price = 0.0
         usd = qty * price
         if qty <= 0 or usd < 5:
-            return {"ok": False, "error": f"لا رصيد قابل للبيع في {sym} (القيمة ${usd:.2f})"}
-        led = load_ledger()
+            return {"ok": False, "error": f"لا مركز دفتري قابل للبيع في {sym} (القيمة ${usd:.2f})"}
         gain = led.unrealized_gain_pct(sym, price)
         try:
             # exact-qty exit (no dust); quote-qty fallback like the flatten path
@@ -2944,7 +2992,10 @@ def make_handler(cfg: AppConfig, state: AppState):
             with state.lock:
                 d = {
                     "signal": state.signal,
-                    "account": state.account,
+                    # strip private keys (_balances = 468 raw faucet entries,
+                    # _prices = full price map) — internal plumbing, not UI data
+                    "account": {k: v for k, v in (state.account or {}).items()
+                                if not str(k).startswith("_")},
                     "portfolio": state.portfolio,
                     "actions": list(state.actions),
                     "updated": state.updated,

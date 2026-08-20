@@ -210,6 +210,33 @@ def test_resolve_whitelist_manages_ledger_coin_outside_universe():
     assert "JUNKUSDT" not in wl  # never bought, not in universe -> left alone
 
 
+def test_managed_balances_clamps_wallet_to_ledger():
+    """Managed capital = USDT cash + LEDGER positions only. A faucet reset (or
+    the user's private coins on live) must be invisible: foreign assets dropped,
+    ledger coins clamped to min(wallet, ledger) — the Aug-21 reset stuffed the
+    wallet with 468 assets worth $402k and sizing ballooned 130x without this."""
+    from zambahola_beta.ledger import Ledger
+    from zambahola_beta.webapp import _managed_balances
+    led = Ledger()
+    led.record("BUY", "LINKUSDT", usd=380.0, price=10.5, fee_bps=0)   # ~36.19 LINK
+    led.record("BUY", "METUSDT", usd=374.0, price=0.213, fee_bps=0)   # ~1755 MET
+    wallet = {"USDT": 10000.0, "BTC": 1.0, "ETH": 1.0, "WBETH": 1.0,  # faucet junk
+              "LINK": 36.0,   # slightly less than ledger (fees) -> wallet wins
+              "MET": 99999.0}  # faucet refill way above ledger -> ledger wins
+    mng = _managed_balances(wallet, led)
+    assert mng["USDT"] == 10000.0
+    assert "BTC" not in mng and "ETH" not in mng and "WBETH" not in mng
+    assert mng["LINK"] == 36.0
+    assert abs(mng["MET"] - led.positions["METUSDT"].qty) < 1e-9
+    # downstream: whitelist built from managed balances never manages faucet
+    # coins even when they ARE in the scanned universe (BTC/ETH always are)
+    uni = ["BTCUSDT", "ETHUSDT", "LINKUSDT", "METUSDT", "SOLUSDT"]
+    wl = _resolve_whitelist({"SOLUSDT": 1.0}, mng, universe=uni,
+                            ledger_syms={"LINKUSDT", "METUSDT"})
+    assert "BTCUSDT" not in wl and "ETHUSDT" not in wl
+    assert {"SOLUSDT", "LINKUSDT", "METUSDT"} <= set(wl)
+
+
 def test_appstate_log_caps_history():
     st = AppState()
     for i in range(150):
