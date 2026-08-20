@@ -307,13 +307,25 @@ def _save_config(cfg: AppConfig) -> None:
     try:
         p = _config_path()
         p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text(json.dumps({k: getattr(cfg, k) for k in _PERSIST_FIELDS}), "utf-8")
+        d = {k: getattr(cfg, k) for k in _PERSIST_FIELDS}
+        # persisted so a restart can RESTORE live mode — but restoring also
+        # requires the ZAMBAHOLA_I_ACCEPT_REAL_TRADING=RISK env (see _load_config)
+        d["live"] = bool(cfg.live)
+        p.write_text(json.dumps(d), "utf-8")
     except Exception:  # noqa: BLE001
         pass
 
 
 def _load_config(cfg: AppConfig) -> None:
-    """Restore persisted settings (never `live` — always start on safe testnet)."""
+    """Restore persisted settings.
+
+    `live` is restored ONLY when the operator's risk acknowledgment env
+    (ZAMBAHOLA_I_ACCEPT_REAL_TRADING=RISK) is present. Pure boot-to-testnet
+    looked safe but caused the 2026-08-21 incident: a routine app restart
+    silently DOWNGRADED a live bot to testnet — real positions ran unprotected
+    (no stops/floors) while the strategy traded a faucet wallet. With the env
+    ack the operator has already accepted live risk; without it we still boot
+    testnet-safe."""
     try:
         data = json.loads(_config_path().read_text("utf-8"))
     except Exception:  # noqa: BLE001
@@ -324,6 +336,9 @@ def _load_config(cfg: AppConfig) -> None:
                 setattr(cfg, k, type(getattr(cfg, k))(data[k]))
             except Exception:  # noqa: BLE001
                 pass
+    if (bool(data.get("live"))
+            and os.environ.get("ZAMBAHOLA_I_ACCEPT_REAL_TRADING") == "RISK"):
+        cfg.live = True
     # live spot cannot lever: a persisted UI "leverage" >1 only inflates the target
     # weights and silently disables the regime cash-scaling (Aug 1: 3x deployed 100%
     # of the real book in a 0.50 regime that called for ~50% cash).

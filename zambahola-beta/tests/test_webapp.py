@@ -237,6 +237,26 @@ def test_resolve_whitelist_manages_ledger_coin_outside_universe():
     assert "JUNKUSDT" not in wl  # never bought, not in universe -> left alone
 
 
+def test_config_restores_live_only_with_risk_ack(tmp_path, monkeypatch):
+    """A restart must NOT silently downgrade a live bot to testnet (2026-08-21:
+    real positions ran unprotected while the strategy traded a faucet wallet).
+    `live` is restored across restarts ONLY with the operator's risk-ack env —
+    without it we still boot testnet-safe."""
+    import zambahola_beta.webapp as wa
+    monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
+    cfg = AppConfig()
+    cfg.live = True
+    wa._save_config(cfg)
+    monkeypatch.delenv("ZAMBAHOLA_I_ACCEPT_REAL_TRADING", raising=False)
+    c2 = AppConfig()
+    wa._load_config(c2)
+    assert c2.live is False  # no ack -> testnet-safe boot
+    monkeypatch.setenv("ZAMBAHOLA_I_ACCEPT_REAL_TRADING", "RISK")
+    c3 = AppConfig()
+    wa._load_config(c3)
+    assert c3.live is True  # ack present -> live survives restarts
+
+
 def test_managed_balances_clamps_wallet_to_ledger():
     """Managed capital = USDT cash + LEDGER positions only. A faucet reset (or
     the user's private coins on live) must be invisible: foreign assets dropped,
