@@ -2056,6 +2056,24 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         if dup:
             plan.orders[:] = [o for o in plan.orders if not (o.side == "SELL" and o.symbol in force_syms)]
             state.log(f"⏭️ تجاهل {len(dup)} بيع مكرر (خروج إجباري نُفّذ)")
+    # EARLY-SCOUT positions (H-023) are not in TODAY's book by design — their
+    # verdict is the NEXT close. A same-candle (flex) rotation must not dump them
+    # as "no trend": the flex rotation sold scout ALLO 37 min in, truncating the
+    # measured hold-to-close edge. Stops/floors still protect them meanwhile.
+    with state.lock:
+        _scouted_now = {s for s, v in state.scout_candle.items()
+                        if v == str(sig.get("as_of") or "")}
+    if _scouted_now:
+        sc_dup = [o for o in plan.orders
+                  if o.side == "SELL" and o.symbol in _scouted_now
+                  and targets.get(o.symbol, 0.0) <= 0]
+        if sc_dup:
+            _sc_set = {o.symbol for o in sc_dup}
+            plan.orders[:] = [o for o in plan.orders if not (
+                o.side == "SELL" and o.symbol in _sc_set)]
+            state.log("🔭 حماية كشّاف: تأجيل بيع "
+                      + " · ".join(sorted(_sc_set))
+                      + " حتى حكم الإقفال")
     # during the take-profit cooldown, keep the banked gain in CASH: allow sells
     # (risk exits) but block new buys so we don't immediately re-deploy the profit.
     if in_cooldown:
