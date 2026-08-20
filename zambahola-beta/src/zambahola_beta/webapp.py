@@ -1820,7 +1820,14 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         # every hour just spams the log with a sell that can never happen.
         held_syms = {s for s, p in led.positions.items()
                      if p.qty > 1e-12 and p.qty * allp.get(s, 0.0) >= MIN_NOTIONAL_USD}
-        drop_exit_syms = _book_drop_exits(held_syms, book, lock_syms | risk_exit_syms)
+        # EARLY-SCOUT positions (H-023) are INTENTIONALLY not in today's book —
+        # they only rank at the NEXT close. Book-drop sold the first live scout
+        # (ACE) 55 min after entry; the study's edge assumes holding until the
+        # close confirms or fades. Their verdict belongs to the next rotation.
+        scouted_now = {s for s, v in state.scout_candle.items()
+                       if v == str(sig.get("as_of") or "")}
+        drop_exit_syms = _book_drop_exits(held_syms - scouted_now, book,
+                                          lock_syms | risk_exit_syms)
         for s in drop_exit_syms:
             targets[s] = 0.0
             if s not in whitelist:
