@@ -843,7 +843,11 @@ class AppConfig:
     # Known cost (backtested, family rejected): occasionally sells a future runner
     # early — the operator explicitly accepted that price for banked certainty.
     profit_floor_arm: float = 0.06
-    profit_floor_lock: float = 0.01
+    # lock line 2% (not 1%): the 5-min guard cadence samples LATE on fast coins —
+    # both live floor exits measured ~1pp of slip past the line (PUMP +1%->-0.1%,
+    # HEMI +1%->+0.1%). Locking at +2% makes the REALIZED exit ~+1%, which is the
+    # operator's actual mandate ("bank it green, never round-trip a +6% peak").
+    profit_floor_lock: float = 0.02
     profit_lock_arm: float = 0.15  # arm the profit ratchet once a position is up this %
     profit_lock_giveback: float = 0.07  # FLOOR give-back; actual is vol-adaptive (7%-18%)
     min_hold_hours: float = 24.0  # anti-churn: hold a new position at least this long (rotation only)
