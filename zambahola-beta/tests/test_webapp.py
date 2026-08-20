@@ -628,6 +628,77 @@ def test_fast_guard_cancels_tranche_for_exited_or_banned_coin(tmp_path, monkeypa
     assert state.pending_tranches == {}
 
 
+def _scout_env(tmp_path, monkeypatch, client, hour_gain=0.12):
+    """Env for _early_scout: signal snapshot + hourly-close confirmation klines."""
+    import zambahola_beta.data as data_mod
+    wa = _fast_guard_env(tmp_path, monkeypatch, client)
+
+    def _kl(symbol, interval="1h", total=3, **kw):
+        pc = 1.0  # matches candle_close below
+        return pd.DataFrame({"open": [pc, pc], "high": [pc * 1.2, pc * 1.2],
+                             "low": [pc, pc], "close": [pc * (1 + hour_gain)] * 2,
+                             "open_time": [1, 2]})
+
+    monkeypatch.setattr(data_mod, "fetch_klines", _kl)
+    return wa
+
+
+def test_early_scout_buys_late_crossing_and_dedupes(tmp_path, monkeypatch):
+    """H-023: a coin crossing >= +10% above yesterday's close AFTER 12:00 UTC on
+    a non-negative base gets a half-slot scout entry ONCE per candle; before the
+    window hour nothing fires."""
+    from zambahola_beta.ledger import load_ledger
+    client = _GuardClient({"UPUSDT": 1.12, "FLATUSDT": 1.01},
+                          {"USDT": 1000.0})
+    wa = _scout_env(tmp_path, monkeypatch, client)
+    cfg = AppConfig(top_n=4, max_order_usd=500.0)
+    state = AppState()
+    state.auto_execute = True
+    state.signal = {"as_of": "2026-08-20", "regime": 1.0,
+                    "candle_close": {"UPUSDT": 1.0, "FLATUSDT": 1.0},
+                    "ranked": [{"symbol": "UPUSDT", "base_prior": 0.05},
+                               {"symbol": "FLATUSDT", "base_prior": 0.05}]}
+    led = load_ledger()
+    # before the window: no scout
+    assert wa._early_scout(cfg, state, client, led, client.all_prices(),
+                           client.balances(), now_hour=9) == 0
+    # inside the window: UPUSDT (+12%) fires, FLAT (+1%) doesn't
+    n = wa._early_scout(cfg, state, client, led, client.all_prices(),
+                        client.balances(), now_hour=15)
+    assert n == 1 and client.buys == ["UPUSDT"]
+    assert state.scout_candle.get("UPUSDT") == "2026-08-20"
+    led2 = load_ledger()
+    assert led2.positions["UPUSDT"].qty > 0
+    # same candle again: deduped, no second buy
+    assert wa._early_scout(cfg, state, client, led2, client.all_prices(),
+                           client.balances(), now_hour=16) == 0
+    assert client.buys == ["UPUSDT"]
+
+
+def test_early_scout_respects_base_ban_and_cap(tmp_path, monkeypatch):
+    """No scout for: negative 6d base (DODO trap), banned symbols, or beyond
+    scout_max concurrent scouts per candle."""
+    from zambahola_beta.ledger import load_ledger
+    client = _GuardClient({"AUSDT": 1.15, "BUSDT": 1.15, "CUSDT": 1.15, "DUSDT": 1.15},
+                          {"USDT": 1000.0})
+    wa = _scout_env(tmp_path, monkeypatch, client)
+    cfg = AppConfig(top_n=4, max_order_usd=500.0, scout_max=2)
+    state = AppState()
+    state.auto_execute = True
+    state.sell_ban_until = {"BUSDT": time.time() + 3600}
+    state.signal = {"as_of": "2026-08-20", "regime": 1.0,
+                    "candle_close": {s: 1.0 for s in ("AUSDT", "BUSDT", "CUSDT", "DUSDT")},
+                    "ranked": [{"symbol": "AUSDT", "base_prior": -0.05},   # dead-week pump
+                               {"symbol": "BUSDT", "base_prior": 0.05},    # banned
+                               {"symbol": "CUSDT", "base_prior": 0.05},
+                               {"symbol": "DUSDT", "base_prior": 0.05}]}
+    n = wa._early_scout(cfg, state, client, led := load_ledger(),
+                        client.all_prices(), client.balances(), now_hour=20)
+    # only C and D qualify; cap=2 allows both, A (base<0) and B (ban) skipped
+    assert n == 2 and sorted(client.buys) == ["CUSDT", "DUSDT"]
+    assert "AUSDT" not in state.scout_candle and "BUSDT" not in state.scout_candle
+
+
 def test_manual_sell_books_bans_reentry_and_requires_balance(tmp_path, monkeypatch):
     """Dashboard single-coin sell: full exit booked in the ledger + >=24h re-buy
     ban (the human kicked it out; auto must not re-buy it next cycle)."""

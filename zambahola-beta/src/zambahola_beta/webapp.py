@@ -244,6 +244,7 @@ def _save_auto(state: AppState) -> None:
             "last_rotation_ts": state.last_rotation_ts,
             "flex_rearm_candle": state.flex_rearm_candle,
             "pending_tranches": state.pending_tranches,
+            "scout_candle": state.scout_candle,
         }), "utf-8")
     except Exception:  # noqa: BLE001
         pass
@@ -268,6 +269,9 @@ def _load_auto(state: AppState) -> None:
         if isinstance(tr, dict):
             state.pending_tranches = {str(k): dict(v) for k, v in tr.items()
                                       if isinstance(v, dict)}
+        sc = d.get("scout_candle")
+        if isinstance(sc, dict):
+            state.scout_candle = {str(k): str(v) for k, v in sc.items()}
         raw = d.get("sell_ban_until")
         if isinstance(raw, dict):
             state.sell_ban_until = {str(k): float(v) for k, v in raw.items()}
@@ -288,6 +292,7 @@ _PERSIST_FIELDS = (
     "max_entry_gap_pct", "entry_quality_dd_penalty", "entry_max_dd",
     "max_spike_1d", "spike_base_max", "min_score_frac", "chop_dampener",
     "staged_entry", "stage_frac", "stage_dip", "stage_wait_h", "stage_min_gain",
+    "early_scout", "scout_cross", "scout_hour_min", "scout_frac", "scout_max",
     "max_lev", "lev_target_vol", "lev_gross_cap", "lev_overrides",
     "flex_rearm", "flex_rearm_frac", "flex_rearm_min_hours",
     "margin",
@@ -801,6 +806,21 @@ class AppConfig:
     stage_dip: float = 0.03
     stage_wait_h: float = 12.0
     stage_min_gain: float = 0.10
+    # EARLY SCOUT (H-023): waiting for the 00:00 close buys the top of a big day —
+    # but entering on EVERY intraday +10% crossing loses too (44% fade before the
+    # close at -7% each). The edge lives in LATE crossings: after 12:00 UTC there's
+    # little time left to fade (confirm rate 62-70%) while entry is still hours
+    # below the eventual close. Measured on 76 late crossings over 6 months:
+    # EV +1.43%/trade, positive in BOTH halves (+0.82/+2.02). So: after
+    # scout_hour_min UTC, a coin with non-negative 6d base whose CLOSED hourly
+    # candle crosses >= scout_cross above yesterday's close gets scout_frac of a
+    # normal slot immediately; the close then confirms it (rotation completes the
+    # position) or the rotation sells the fade. Cap: scout_max per candle.
+    early_scout: bool = True
+    scout_cross: float = 0.10
+    scout_hour_min: int = 12
+    scout_frac: float = 0.5
+    scout_max: int = 2
     # PER-COIN LEVERAGE ADVISOR (x1..x max_lev): computed per pick from vol budget x
     # conviction x (soft) regime with a hard liquidation-safety cap (see
     # suggest_leverage). Long-basket A/B (4.4y, 20bps + funding + liquidation sim):
@@ -892,6 +912,7 @@ class AppState:
     last_rotation_ts: float = 0.0  # epoch of the last COMMITTED rotation (flex re-arm timing)
     flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
     pending_tranches: dict = field(default_factory=dict)  # sym -> {usd, limit, deadline} (staged entries, H-022)
+    scout_candle: dict = field(default_factory=dict)  # sym -> candle as_of already scouted (H-023 dedupe)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def log(self, msg: str) -> None:
@@ -2236,6 +2257,105 @@ def _process_tranches(cfg: AppConfig, state: AppState, client, led, allp: dict) 
         return len(state.pending_tranches)
 
 
+def _early_scout(cfg: AppConfig, state: AppState, client, led, allp: dict,
+                 balances: dict, now_hour: int | None = None) -> int:
+    """EARLY intraday entry (H-023): after scout_hour_min UTC, buy scout_frac of
+    a normal slot in a coin whose CLOSED 1h candle crossed >= scout_cross above
+    yesterday's close on a non-negative 6d base — hours before the 00:00 close
+    would confirm it. The rotation then completes confirmed picks (H-022 stages
+    the remainder) and SELLS the fades at ~the close, exactly as the study
+    priced them (EV +1.43%/late crossing, positive in both sample halves).
+    Returns the number of scout entries placed."""
+    if not (cfg.early_scout and state.auto_execute):
+        return 0
+    if state.halted or time.time() < state.port_tp_cooldown_until:
+        return 0
+    h = now_hour if now_hour is not None else time.gmtime().tm_hour
+    if h < cfg.scout_hour_min:
+        return 0
+    with state.lock:
+        sig = dict(state.signal or {})
+        scouted = dict(state.scout_candle)
+    ranked = sig.get("ranked") or []
+    closes = dict(sig.get("candle_close") or {})
+    as_of = str(sig.get("as_of") or "")
+    if not ranked or not as_of:
+        return 0
+    n_this_candle = sum(1 for v in scouted.values() if v == as_of)
+    if n_this_candle >= cfg.scout_max:
+        return 0
+    # size: scout_frac of an equal-weight slot, regime-scaled, capped by free cash
+    eq = float(balances.get("USDT", 0.0) or 0.0)
+    for s, p in led.positions.items():
+        if p.qty > 1e-12:
+            eq += p.qty * float(allp.get(s, 0.0) or 0.0)
+    regime = float(sig.get("regime") or 1.0)
+    usd = cfg.scout_frac * min(cfg.max_order_usd, eq / max(1, cfg.top_n)) * regime
+    usd = min(usd, float(balances.get("USDT", 0.0) or 0.0) * 0.98)
+    if usd < MIN_NOTIONAL_USD * 1.1:
+        return 0
+    placed = 0
+    from .data import fetch_klines
+    for r in ranked:
+        sym = r.get("symbol", "")
+        if not sym or scouted.get(sym) == as_of:
+            continue
+        pc = float(closes.get(sym) or r.get("candle_close") or 0.0)
+        px = float(allp.get(sym, 0.0) or 0.0)
+        if pc <= 0 or px <= 0 or px / pc - 1.0 < cfg.scout_cross:
+            continue
+        if float(r.get("base_prior", -1.0)) < 0:
+            continue  # one-day pump on a dead week — the DODO trap, stay out
+        pos = led.positions.get(sym)
+        if pos is not None and pos.qty * px > MIN_NOTIONAL_USD:
+            continue  # already positioned (rotation or a prior scout)
+        if state.sell_ban_until.get(sym, 0) > time.time() or sym in state.pending_tranches:
+            continue
+        # study basis was CLOSED hourly candles: a live tick alone can be a wick —
+        # confirm the last closed 1h candle also sits above the crossing line.
+        try:
+            kl = fetch_klines(sym, "1h", 3, drop_unclosed=True)
+            if not len(kl) or float(kl["close"].iloc[-1]) / pc - 1.0 < cfg.scout_cross:
+                continue
+        except Exception:  # noqa: BLE001 -- no confirmation, no entry
+            continue
+        try:
+            if cfg.margin and isinstance(client, BinanceMargin):
+                lvl = float(client.margin_stats().get("margin_level", 999) or 999)
+                if lvl < getattr(client, "LEVEL_BLOCK_BUYS", MARGIN_LEVEL_BLOCK_BUYS):
+                    break  # liquidation guard outranks any entry idea
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            res = client.market_order(sym, "BUY", quote_qty=round(usd, 2))
+            exec_qty = float(res.get("executedQty", 0) or 0)
+            qf = float(res.get("cummulativeQuoteQty", 0) or 0)
+            if exec_qty <= 0 or qf <= 0:
+                state.log(f"⚠️ كشّاف {sym} لم يُنفَّذ — تخطّي")
+                continue
+            rec = led.record("BUY", sym, round(qf, 2), qf / exec_qty)
+            append_trade({**rec, "mode": "live" if cfg.live else "testnet",
+                          "why": f"كشّاف مبكر: عبور +{cfg.scout_cross * 100:.0f}% قبل الإقفال (H-023)"})
+            state.log(f"🔭 كشّاف مبكر {sym}: عبر {(px / pc - 1) * 100:+.0f}% من إقفال أمس "
+                      f"(بعد {cfg.scout_hour_min}:00 UTC) — دخول ${qf:.0f} الآن؛ "
+                      f"الإقفال يؤكده أو يبيعه التدوير")
+            placed += 1
+            n_this_candle += 1
+        except Exception as exc:  # noqa: BLE001
+            state.log(f"✗ فشل كشّاف {sym}: {exc}")
+        # mark even on failure so a rejecting symbol isn't retried every 5 min
+        with state.lock:
+            state.scout_candle[sym] = as_of
+        if n_this_candle >= cfg.scout_max:
+            break
+    with state.lock:  # prune old candles so the dedupe map can't grow unbounded
+        state.scout_candle = {k: v for k, v in state.scout_candle.items() if v == as_of}
+    if placed:
+        save_ledger(led)
+    _save_auto(state)
+    return placed
+
+
 @_serialized
 def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     """FAST protective sweep (every ~5 min): hard-stop / trailing-stop /
@@ -2246,7 +2366,12 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     so fills are booked from the real exchange response and margin sells
     AUTO_REPAY the loan."""
     led = load_ledger()
-    if not any(p.qty > 1e-12 for p in led.positions.values()):
+    have_pos = any(p.qty > 1e-12 for p in led.positions.values())
+    # the early scout (H-023) must run even ALL-CASH — that's exactly the state
+    # after a day whose picks were all knife-blocked (the GPS/ACE morning)
+    scout_window = (cfg.early_scout and state.auto_execute and not state.halted
+                    and time.gmtime().tm_hour >= cfg.scout_hour_min)
+    if not have_pos:
         if state.pending_tranches:
             # orphaned tranches (all positions gone) -> cancel; never dip-buy ghosts
             with state.lock:
@@ -2254,7 +2379,8 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
                 state.pending_tranches.clear()
             _save_auto(state)
             state.log(f"🚮 إلغاء {n_orph} شريحة معلقة — لا مراكز قائمة")
-        return {"ok": True, "sold": 0}
+        if not scout_window:
+            return {"ok": True, "sold": 0}
     try:
         client = _connect(cfg.live, cfg.margin)
         if client is None:
@@ -2336,6 +2462,8 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     if not reasons:
         save_ledger(led)  # persist the refreshed peaks for the next pass
         _process_tranches(cfg, state, client, led, allp)
+        if scout_window:
+            _early_scout(cfg, state, client, led, allp, balances)
         return {"ok": True, "sold": 0}
     for s, why in reasons.items():
         state.log(f"⚡ حارس سريع (5د): {why} {s} → بيع فوري")
@@ -2352,6 +2480,8 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
     # staged-entry tranches AFTER exits: a coin stopped/banned this pass gets its
     # tranche cancelled here instead of dip-buying straight back into the knife
     _process_tranches(cfg, state, client, led, allp)
+    if scout_window:
+        _early_scout(cfg, state, client, led, allp, balances)
     return {"ok": True, "sold": placed}
 
 
@@ -2912,6 +3042,16 @@ def make_handler(cfg: AppConfig, state: AppState):
                 cfg.stage_wait_h = max(1.0, min(24.0, float(body["stage_wait_h"])))
             if "stage_min_gain" in body:
                 cfg.stage_min_gain = max(0.0, min(0.5, float(body["stage_min_gain"])))
+            if "early_scout" in body:
+                cfg.early_scout = bool(body["early_scout"])
+            if "scout_cross" in body:
+                cfg.scout_cross = max(0.03, min(0.5, float(body["scout_cross"])))
+            if "scout_hour_min" in body:
+                cfg.scout_hour_min = max(0, min(23, int(body["scout_hour_min"])))
+            if "scout_frac" in body:
+                cfg.scout_frac = max(0.1, min(1.0, float(body["scout_frac"])))
+            if "scout_max" in body:
+                cfg.scout_max = max(0, min(5, int(body["scout_max"])))
             if "max_lev" in body:
                 cfg.max_lev = max(0.0, min(20.0, float(body["max_lev"])))
             if "lev_target_vol" in body:
