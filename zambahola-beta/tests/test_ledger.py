@@ -64,6 +64,22 @@ def test_partial_sell_keeps_position():
     assert round(pos.avg, 4) == 1.0    # avg cost unchanged on partial sell
 
 
+def test_near_full_sell_folds_crumbs_instead_of_ghost_position():
+    """A LOT_SIZE-rounded exit that leaves <$1 must fully close the position —
+    a $0.2 ghost kept its +7% peak and re-fired the profit floor every guard
+    pass (HEMI, 2026-08-20)."""
+    led = Ledger()
+    led.record("BUY", "HEMIUSDT", usd=100.0, price=0.01, fee_bps=0)   # 10000 units
+    led.update_peaks({"HEMIUSDT": 0.0107})                            # peak +7%
+    led.record("SELL", "HEMIUSDT", usd=99.7, price=0.01, fee_bps=0)   # crumb: $0.3
+    pos = led.positions["HEMIUSDT"]
+    assert pos.qty == 0.0 and pos.cost == 0.0 and pos.peak == 0.0
+    # the crumb's residual cost is realized (a tiny loss), not silently dropped
+    assert round(led.realized, 2) == 0.0
+    # and no exit scanner can ever fire on it again
+    assert "HEMIUSDT" not in led.profit_floor_exits({"HEMIUSDT": 0.0101}, 0.06, 0.02)
+
+
 def test_profit_lock_ratchet():
     led = Ledger()
     led.record("BUY", "SYNUSDT", usd=1000.0, price=1.0)   # entry @1, peak=1

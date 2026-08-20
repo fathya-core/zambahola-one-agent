@@ -96,7 +96,17 @@ class Ledger:
                     self.wins += 1
                 elif realized < 0:
                     self.losses += 1
+                # a near-full exit leaves LOT_SIZE crumbs (qty*px < $1) that can never
+                # be sold on-exchange, yet keep the position "alive" — with its peak —
+                # so exit guards re-fire on a $0.2 ghost every pass (HEMI floor alert
+                # repeated 4 min after the real sell). Fold crumbs into realized now.
+                if 1e-12 < pos.qty and pos.qty * price < 1.0:
+                    residual = pos.qty * price - pos.cost
+                    self.realized += residual
+                    realized += residual
+                    pos.qty = pos.cost = 0.0
                 if pos.qty <= 1e-12:  # fully closed -> clear peak/clock for next entry
+                    pos.qty = pos.cost = 0.0
                     pos.peak = 0.0
                     pos.t_entry = 0.0
         return {
