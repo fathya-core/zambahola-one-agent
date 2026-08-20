@@ -73,31 +73,58 @@ def test_compute_pnl_neutralizes_external_deposit():
     assert abs(wd["pnl_usd"]) < 1e-6 and wd["drawdown_pct"] == 0.0
 
 
-def test_spot_flow_detector_books_unexplained_usdt_jump(tmp_path, monkeypatch):
-    """USDT jumps $430 between samples; trades explain only $50 (one SELL) ->
-    the remaining $380 is an external deposit and must land in flows.json.
-    Tiny residues (fees/rounding) must NOT be booked."""
+def test_spot_flow_detector_books_stable_deposit_after_confirmation(tmp_path, monkeypatch):
+    """USDT jumps $430; trades explain only $50 (one SELL) -> the remaining
+    $380 is a REAL external deposit, but it must persist SPOT_FLOW_STABLE_N
+    spaced samples before it's booked (single reads can be API glitches).
+    While pending, samples are UNTRUSTED (no trading/recording on them)."""
     import time as _t
 
     import zambahola_beta.webapp as wa
     from zambahola_beta.ledger import append_trade
     monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
     state = AppState()
-    state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n = 1000.0, _t.time() - 300, 0
+    state.usdt_accepted, state.usdt_accepted_n = 1000.0, 0
     append_trade({"t": _t.strftime("%Y-%m-%d %H:%M:%S"), "side": "SELL",
                   "symbol": "XUSDT", "usd": 50.0, "price": 1.0})
-    wa._detect_spot_flow(state, 1430.0)
+    for i in range(wa.SPOT_FLOW_STABLE_N):
+        state.usdt_candidate_ts -= wa.SPOT_FLOW_MIN_GAP_S + 1  # space the samples
+        trusted = wa._detect_spot_flow(state, 1430.0)
+        assert trusted == (i == wa.SPOT_FLOW_STABLE_N - 1)  # only the last confirms
+        assert len(wa._load_flows()) == (1 if trusted else 0)
     flows = wa._load_flows()
     assert len(flows) == 1 and abs(flows[0]["usd"] - 380.0) < 1.0
-    assert state.last_usdt_seen == 1430.0 and state.last_trades_n == 1
-    # fee-sized drift stays silent — and the already-counted SELL must NOT be
-    # re-counted in this second window (line-count windowing, no phantom flow)
-    wa._detect_spot_flow(state, 1428.5)
+    assert state.usdt_accepted == 1430.0 and state.usdt_accepted_n == 1
+    # fee-sized drift stays trusted+silent — and the already-counted SELL must
+    # NOT be re-counted (line-count windowing, no phantom flow)
+    assert wa._detect_spot_flow(state, 1428.5) is True
     assert len(wa._load_flows()) == 1
     # first sample after boot (sentinels) only baselines, never books
     fresh = AppState()
-    wa._detect_spot_flow(fresh, 5000.0)
-    assert len(wa._load_flows()) == 1 and fresh.last_usdt_seen == 5000.0
+    assert wa._detect_spot_flow(fresh, 5000.0) is True
+    assert len(wa._load_flows()) == 1 and fresh.usdt_accepted == 5000.0
+
+
+def test_spot_flow_detector_rejects_oscillating_glitch(tmp_path, monkeypatch):
+    """The 2026-08-21 testnet incident: the API alternated between the real
+    wallet (~$1.6k) and the faucet default ($10k) every few minutes. The
+    glitch level must NEVER be accepted or booked as a flow, glitch samples
+    must be untrusted (freeze trading), and real-level samples stay trusted."""
+    import zambahola_beta.webapp as wa
+    monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
+    state = AppState()
+    state.usdt_accepted, state.usdt_accepted_n = 1613.0, 0
+    for _ in range(6):  # 1613 -> 10000 -> 1613 -> 10000 ... (no trades at all)
+        state.usdt_candidate_ts -= wa.SPOT_FLOW_MIN_GAP_S + 1
+        assert wa._detect_spot_flow(state, 10000.0) is False  # glitch: untrusted
+        state.usdt_candidate_ts -= wa.SPOT_FLOW_MIN_GAP_S + 1
+        assert wa._detect_spot_flow(state, 1613.0) is True  # real level: trusted
+    assert wa._load_flows() == []  # oscillation never books a fake deposit
+    assert state.usdt_accepted == 1613.0
+    # and 3 QUICK glitch reads (< min gap apart) still don't confirm the level
+    for _ in range(5):
+        assert wa._detect_spot_flow(state, 10000.0) is False
+    assert wa._load_flows() == [] and state.usdt_accepted == 1613.0
 
 
 def test_port_tp_arm_scales_with_capital_not_stale_absolute():

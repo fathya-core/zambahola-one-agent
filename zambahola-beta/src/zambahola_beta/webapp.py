@@ -238,9 +238,11 @@ def _save_auto(state: AppState) -> None:
             "port_tp_cooldown_until": state.port_tp_cooldown_until,
             "sell_ban_until": state.sell_ban_until,
             "flow_seen_ms": state.flow_seen_ms,
-            "last_usdt_seen": state.last_usdt_seen,
-            "last_usdt_ts": state.last_usdt_ts,
-            "last_trades_n": state.last_trades_n,
+            "usdt_accepted": state.usdt_accepted,
+            "usdt_accepted_n": state.usdt_accepted_n,
+            "usdt_candidate": state.usdt_candidate,
+            "usdt_candidate_n": state.usdt_candidate_n,
+            "usdt_candidate_ts": state.usdt_candidate_ts,
             "last_rotation_ts": state.last_rotation_ts,
             "flex_rearm_candle": state.flex_rearm_candle,
             "pending_tranches": state.pending_tranches,
@@ -260,9 +262,11 @@ def _load_auto(state: AppState) -> None:
         state.pnl_peak_usd = float(d.get("pnl_peak_usd", state.pnl_peak_usd))
         state.port_tp_cooldown_until = float(d.get("port_tp_cooldown_until", state.port_tp_cooldown_until))
         state.flow_seen_ms = float(d.get("flow_seen_ms", state.flow_seen_ms))
-        state.last_usdt_seen = float(d.get("last_usdt_seen", state.last_usdt_seen))
-        state.last_usdt_ts = float(d.get("last_usdt_ts", state.last_usdt_ts))
-        state.last_trades_n = int(d.get("last_trades_n", state.last_trades_n))
+        state.usdt_accepted = float(d.get("usdt_accepted", state.usdt_accepted))
+        state.usdt_accepted_n = int(d.get("usdt_accepted_n", state.usdt_accepted_n))
+        state.usdt_candidate = float(d.get("usdt_candidate", state.usdt_candidate))
+        state.usdt_candidate_n = int(d.get("usdt_candidate_n", state.usdt_candidate_n))
+        state.usdt_candidate_ts = float(d.get("usdt_candidate_ts", state.usdt_candidate_ts))
         state.last_rotation_ts = float(d.get("last_rotation_ts", state.last_rotation_ts))
         state.flex_rearm_candle = str(d.get("flex_rearm_candle", state.flex_rearm_candle))
         tr = d.get("pending_tranches")
@@ -403,32 +407,67 @@ def compute_pnl(hist: list, flows: list | None = None) -> dict | None:
     }
 
 
-def _detect_spot_flow(state: "AppState", usdt_now: float) -> None:
-    """USDT balance can only change via booked trades or EXTERNAL transfers.
-    Whatever the trades file can't explain between two samples is a deposit or
-    withdrawal -> book it in flows.json (margin mode has its own transfer-API
-    detector; this covers SPOT, where the user tops up from their phone).
+SPOT_FLOW_STABLE_N = 3       # matching samples required to accept a new USDT level
+SPOT_FLOW_MIN_GAP_S = 120.0  # confirmations must be spaced (3 quick reads ≠ stable)
+
+
+def _detect_spot_flow(state: "AppState", usdt_now: float) -> bool:
+    """USDT can only change via booked trades or EXTERNAL transfers — but one
+    read is NOT proof. In the 2026-08-21 testnet incident the API alternated
+    for minutes between the real wallet and the faucet's DEFAULT wallet
+    (10,000 USDT / $402k basket); the old single-sample detector instantly
+    booked a fake $8,386 "deposit". Acceptance state machine instead:
+
+    * sample ≈ accepted level (after netting booked trades) -> TRUSTED.
+    * unexplained level -> SUSPECT: keep the accepted level, freeze trading and
+      equity recording, and accept only after the SAME level persists
+      SPOT_FLOW_STABLE_N samples spaced >= SPOT_FLOW_MIN_GAP_S apart. A real
+      deposit/withdrawal is stable -> confirms in ~15 min and books ONCE; an
+      API glitch oscillates -> never confirms, never books, never trades.
 
     Trades are windowed by FILE LINE COUNT, not timestamps — a trade stamped in
-    the same second as a sample would otherwise be double-counted (or missed)
-    across two windows and book a phantom flow."""
-    now = time.time()
+    the same second as a sample would otherwise be double-counted (or missed).
+    Returns True when THIS sample is trustworthy for trading/recording."""
     from .ledger import load_trades
     trades = load_trades(limit=100000)
-    prev, prev_ts, prev_n = state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n
-    state.last_usdt_seen, state.last_usdt_ts, state.last_trades_n = usdt_now, now, len(trades)
-    if prev < 0 or prev_ts <= 0 or prev_n < 0 or len(trades) < prev_n:
-        return  # first sample after boot, or trades file was reset -> re-baseline
+    n_now = len(trades)
+    now = time.time()
+    if state.usdt_accepted < 0 or state.usdt_accepted_n < 0 or n_now < state.usdt_accepted_n:
+        state.usdt_accepted, state.usdt_accepted_n = usdt_now, n_now
+        state.usdt_candidate, state.usdt_candidate_n, state.usdt_candidate_ts = -1.0, 0, 0.0
+        _save_auto(state)
+        return True  # first sample after boot / trades file reset -> baseline
     traded = 0.0
-    for r in trades[prev_n:]:
+    for r in trades[state.usdt_accepted_n:]:
         usd = float(r.get("usd", 0) or 0)
         traded += usd if str(r.get("side", "")).upper() == "SELL" else -usd
-    flow = (usdt_now - prev) - traded
-    if abs(flow) >= max(20.0, 0.01 * max(usdt_now, prev, 1.0)):
-        _append_flow(flow, note="auto-detected")
-        kind = "إيداع" if flow > 0 else "سحب"
-        state.log(f"💰 تدفق خارجي مكتشف: {kind} ${abs(flow):,.2f} — عُزل عن حساب الأداء (الأداء = تداول فقط)")
+    unexplained = (usdt_now - state.usdt_accepted) - traded
+    tol = max(20.0, 0.01 * max(usdt_now, state.usdt_accepted, 1.0))
+    if abs(unexplained) <= tol:
+        state.usdt_accepted, state.usdt_accepted_n = usdt_now, n_now
+        state.usdt_candidate, state.usdt_candidate_n, state.usdt_candidate_ts = -1.0, 0, 0.0
         _save_auto(state)
+        return True
+    same = (state.usdt_candidate >= 0 and abs(usdt_now - state.usdt_candidate)
+            <= max(20.0, 0.01 * max(usdt_now, state.usdt_candidate)))
+    if same:
+        if now - state.usdt_candidate_ts >= SPOT_FLOW_MIN_GAP_S:
+            state.usdt_candidate_n += 1
+            state.usdt_candidate_ts = now
+    else:
+        state.log(f"⚠️ قفزة USDT غير مفسّرة ${state.usdt_accepted:,.0f}→${usdt_now:,.0f} — "
+                  f"تجميد التداول حتى تثبت {SPOT_FLOW_STABLE_N} عينات (خلل منصة أم تحويل حقيقي؟)")
+        state.usdt_candidate, state.usdt_candidate_n, state.usdt_candidate_ts = usdt_now, 1, now
+    if state.usdt_candidate_n >= SPOT_FLOW_STABLE_N:
+        _append_flow(unexplained, note=f"auto-detected (ثبت {SPOT_FLOW_STABLE_N} عينات)")
+        kind = "إيداع" if unexplained > 0 else "سحب"
+        state.log(f"💰 تدفق خارجي مؤكد: {kind} ${abs(unexplained):,.2f} — عُزل عن حساب الأداء (الأداء = تداول فقط)")
+        state.usdt_accepted, state.usdt_accepted_n = usdt_now, n_now
+        state.usdt_candidate, state.usdt_candidate_n, state.usdt_candidate_ts = -1.0, 0, 0.0
+        _save_auto(state)
+        return True
+    _save_auto(state)
+    return False
 
 DASHBOARD_HTML = """<!doctype html><html lang="ar" dir="rtl"><head>
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
@@ -911,9 +950,11 @@ class AppState:
     port_tp_cooldown_until: float = 0.0  # park banked profit in cash until this epoch
     sell_ban_until: dict = field(default_factory=dict)  # sym -> epoch; no re-buy after forced sell
     flow_seen_ms: float = 0.0  # last processed margin-wallet transfer (external-flow detector)
-    last_usdt_seen: float = -1.0  # last sampled USDT balance (spot external-flow detector)
-    last_usdt_ts: float = 0.0  # when that sample was taken
-    last_trades_n: int = -1  # trades-file line count at that sample (windowing without timestamp ambiguity)
+    usdt_accepted: float = -1.0  # last TRUSTED USDT level (spot flow detector / balance trust gate)
+    usdt_accepted_n: int = -1  # trades-file line count at acceptance (windowing without timestamps)
+    usdt_candidate: float = -1.0  # unexplained USDT level pending stability confirmation
+    usdt_candidate_n: int = 0  # consecutive spaced samples matching the candidate
+    usdt_candidate_ts: float = 0.0  # last counted confirmation sample (spacing guard)
     last_rotation_ts: float = 0.0  # epoch of the last COMMITTED rotation (flex re-arm timing)
     flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
     pending_tranches: dict = field(default_factory=dict)  # sym -> {usd, limit, deadline} (staged entries, H-022)
@@ -1202,15 +1243,17 @@ def do_check(cfg: AppConfig, state: AppState, *, with_portfolio: bool = False) -
                 base = sym[:-4] if sym.endswith("USDT") else sym
                 managed += mng.get(base, 0.0) * float(prices_eq.get(sym, 0.0) or 0.0)
         account["managed_usd"] = round(managed, 2)
-        if cfg.margin:  # dedicated margin wallet ≈ managed; keep net-of-debt equity
-            state.record_equity(account["equity_usd"])
-        else:
-            state.record_equity(account["managed_usd"])
+        trusted = True
         if not cfg.margin:  # margin wallet has its own transfer-API detector
             try:
-                _detect_spot_flow(state, float(raw_bal.get("USDT", 0.0) or 0.0))
-            except Exception:  # noqa: BLE001
-                pass
+                trusted = _detect_spot_flow(state, float(raw_bal.get("USDT", 0.0) or 0.0))
+            except Exception:  # noqa: BLE001 -- a trades-file hiccup must not brick equity tracking
+                trusted = True
+        account["balance_suspect"] = not trusted
+        if cfg.margin:  # dedicated margin wallet ≈ managed; keep net-of-debt equity
+            state.record_equity(account["equity_usd"])
+        elif trusted:  # suspect reads (API glitch mid-oscillation) never hit the curve
+            state.record_equity(account["managed_usd"])
         prices = account.get("_prices") or {}
         if prices:
             led = load_ledger()
@@ -1626,6 +1669,17 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     rotate = _should_rotate(sig_as_of, state.last_rebalance_candle, force_rebalance)
 
     balances = client.balances()
+    if not cfg.margin:
+        # BALANCE TRUST GATE: during the testnet incident the API alternated
+        # between the real wallet and the faucet's $402k default — an
+        # unexplained USDT level must persist ~3 spaced samples before any
+        # order may size on it. Suspect read -> no orders this cycle.
+        try:
+            if not _detect_spot_flow(state, float(balances.get("USDT", 0.0) or 0.0)):
+                state.log("🛑 قراءة رصيد غير موثوقة — تخطّي دورة التنفيذ (لا أوامر حتى تستقر)")
+                return {"ok": False, "skipped": "balance_suspect"}
+        except Exception:  # noqa: BLE001
+            pass
     mstats: dict = {}
     if use_margin:
         try:
@@ -2481,6 +2535,14 @@ def do_fast_guard(cfg: AppConfig, state: AppState) -> dict:
         balances = client.balances()
     except Exception as exc:  # noqa: BLE001
         return {"ok": False, "error": str(exc)}
+    if not cfg.margin:
+        # same balance trust gate as the rotation: a glitched wallet read means
+        # glitched fills/bookkeeping — skip exits, tranches and scouts this pass
+        try:
+            if not _detect_spot_flow(state, float(balances.get("USDT", 0.0) or 0.0)):
+                return {"ok": True, "sold": 0, "skipped": "balance_suspect"}
+        except Exception:  # noqa: BLE001
+            pass
     led.update_peaks(allp)
     # TRUE-PEAK BACKFILL: sampling the ticker every ~5 min systematically misses
     # the real high printed BETWEEN passes (measured live on a QUIET day: kline
