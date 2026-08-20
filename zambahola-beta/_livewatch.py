@@ -47,7 +47,7 @@ while time.time() < t_end:
         held = {}  # sym -> avg entry (ledger stores qty+cost; avg is derived)
         for s, p in (led_raw.get("positions") or {}).items():
             q, c = float(p.get("qty", 0) or 0), float(p.get("cost", 0) or 0)
-            if q > 1e-9 and c > 0:
+            if q > 1e-9 and c > 5.0:  # skip exit dust (e.g. $0.13 ETH leftover)
                 held[s] = c / q
         gains = {}
         if held:
