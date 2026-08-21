@@ -247,6 +247,7 @@ def _save_auto(state: AppState) -> None:
             "flex_rearm_candle": state.flex_rearm_candle,
             "pending_tranches": state.pending_tranches,
             "scout_candle": state.scout_candle,
+            "tp_candle": state.tp_candle,
         }), "utf-8")
     except Exception:  # noqa: BLE001
         pass
@@ -276,6 +277,9 @@ def _load_auto(state: AppState) -> None:
         sc = d.get("scout_candle")
         if isinstance(sc, dict):
             state.scout_candle = {str(k): str(v) for k, v in sc.items()}
+        tp = d.get("tp_candle")
+        if isinstance(tp, dict):
+            state.tp_candle = {str(k): str(v) for k, v in tp.items()}
         raw = d.get("sell_ban_until")
         if isinstance(raw, dict):
             state.sell_ban_until = {str(k): float(v) for k, v in raw.items()}
@@ -974,6 +978,7 @@ class AppState:
     flex_rearm_candle: str = ""  # candle that already spent its one flex re-arm (once/day cap)
     pending_tranches: dict = field(default_factory=dict)  # sym -> {usd, limit, deadline} (staged entries, H-022)
     scout_candle: dict = field(default_factory=dict)  # sym -> candle as_of already scouted (H-023 dedupe)
+    tp_candle: dict = field(default_factory=dict)  # sym -> candle as_of already take-profit-trimmed (once/candle)
     lock: threading.Lock = field(default_factory=threading.Lock)
 
     def log(self, msg: str) -> None:
@@ -1594,6 +1599,59 @@ def _force_sell_symbols(
     return placed, sold
 
 
+def _trim_take_profits(
+    client: BinanceSpot, syms: list, balances: dict, allp: dict,
+    led, cfg: AppConfig, state: AppState, sig_as_of: str,
+) -> int:
+    """Market-sell the take-profit fraction of each big winner IMMEDIATELY.
+
+    The trim used to only shrink the target weight and ride plan_rebalance — but
+    the anti-churn gate blocks the plan until a NEW daily candle, so on
+    2026-08-21 ONG spiked +25% at 03:35, the trim was LOGGED, and no order ever
+    existed. Intraday spikes usually round-trip before tomorrow's rotation, so
+    like stops/floors the trim now goes direct to market. The tp_candle latch
+    caps it at once per candle per symbol (hourly cycles re-fire the condition
+    all day); a failed order does NOT latch, so the next cycle retries."""
+    placed = 0
+    for sym in syms:
+        if state.tp_candle.get(sym) == sig_as_of:
+            continue  # already banked this candle
+        p = led.positions.get(sym)
+        px = allp.get(sym, 0.0)
+        if p is None or p.qty <= 1e-12 or px <= 0:
+            continue
+        base = sym[:-4] if sym.endswith("USDT") else sym
+        avail = min(p.qty, float(balances.get(base, p.qty) or 0.0))
+        # no SELL_MARGIN here: it exists for FULL-wallet sells; a 30% partial has
+        # 70% headroom, and shaving it 8% would silently under-bank every trim
+        amt = round(avail * px * cfg.take_profit_frac, 2)
+        if amt < MIN_NOTIONAL_USD:
+            continue  # exchange would refuse the order — leave the runt alone
+        g = led.unrealized_gain_pct(sym, px) or 0.0
+        try:
+            res = client.market_order(sym, "SELL", quote_qty=amt)
+            exq = float((res or {}).get("executedQty", 0) or 0)
+            qf = float((res or {}).get("cummulativeQuoteQty", 0) or 0)
+            gross, fill_px = (round(qf, 2), qf / exq) if exq > 0 and qf > 0 else (amt, px)
+            rec = led.record("SELL", sym, gross, fill_px)
+            append_trade({**rec, "mode": "live" if cfg.live else "testnet",
+                          "why": f"جني أرباح +{g:.0f}%"})
+            balances[base] = max(0.0, float(balances.get(base, 0.0) or 0.0) - gross / fill_px)
+            with state.lock:
+                state.tp_candle[sym] = sig_as_of
+            placed += 1
+            state.log(f"{'حقيقي' if cfg.live else 'testnet'} 💰 جني أرباح {sym} ${gross} ✓ "
+                      f"— +{g:.0f}% → بيع {int(cfg.take_profit_frac * 100)}% · ربح ${rec['realized']}")
+        except Exception as exc:  # noqa: BLE001
+            state.log(f"✗ فشل جني أرباح {sym}: {exc}")
+    if placed:
+        with state.lock:  # prune stale candles so the latch map can't grow unbounded
+            state.tp_candle = {k: v for k, v in state.tp_candle.items() if v == sig_as_of}
+        save_ledger(led)
+        _save_auto(state)
+    return placed
+
+
 def _reconcile_ledger(led, balances: dict, allp: dict, state: AppState,
                       *, live: bool = False) -> bool:
     """Idempotency guard: make the ledger match the real wallet every cycle.
@@ -1887,13 +1945,17 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
             state.log(f"🧯 أرضية الربح {sym}: قمة +{pk:.0f}% ثم {g:+.1f}% → بيع لحماية المكسب")
         if floor_syms and cfg.reentry_ban_hours > 0:
             _ban_symbols(state, floor_syms, cfg.reentry_ban_hours)
-    # 2b) opportunistic profit-taking: trim winners above the take-profit threshold
-    if targets:
+    # 2b) opportunistic profit-taking: trim winners above the take-profit threshold.
+    # Targets shrink EVERY cycle (so no plan on this candle re-buys the trimmed
+    # slice); the sell itself executes DIRECTLY below via _trim_take_profits —
+    # the rotation gate must never defer banking a +25% spike to tomorrow.
+    tp_trims: list = []
+    if targets and not breaker:
         for sym in list(targets):
             g = led.unrealized_gain_pct(sym, prices.get(sym, 0.0))
             if g is not None and g >= cfg.take_profit_pct and targets[sym] > 0:
                 targets[sym] = round(targets[sym] * (1 - cfg.take_profit_frac), 4)
-                state.log(f"💰 جني أرباح {sym}: +{g:.0f}% → بيع {int(cfg.take_profit_frac * 100)}%")
+                tp_trims.append(sym)
     # 2b2) RISK EXITS — fire on ANY ledger position even after it drops OUT of the
     # scanned universe (a crashed strategy buy must still be stopped; only untracked
     # faucet tokens are left alone). Cuts deep losers + dumps dead-weight stablecoins.
@@ -2014,6 +2076,14 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
         if d_forced or d_sold:
             save_ledger(led)
             balances = client.balances()
+    # take-profit trims fire direct too (once per candle) — see _trim_take_profits.
+    tp_placed = 0
+    if tp_trims and not breaker:
+        tp_placed = _trim_take_profits(client, tp_trims, balances, allp, led, cfg,
+                                       state, sig_as_of)
+        if tp_placed:
+            forced += tp_placed  # counted in this cycle's sell tally
+            balances = client.balances()
 
     blocked_reentry = _apply_reentry_bans(targets, state)
     if blocked_reentry:
@@ -2098,7 +2168,7 @@ def do_execute(cfg: AppConfig, state: AppState, *, force_rebalance: bool = False
     # already ran above via forced sells — but skip ROTATION (new entries + rebalance
     # trims), the noise-trading that bled 19/21 trades. Rotation resumes on a new candle.
     if not rotate:
-        if force_syms:
+        if force_syms or tp_placed:
             save_ledger(led)
             return {"ok": True, "orders": forced, "buys": 0, "sells": forced,
                     "rotated": False}

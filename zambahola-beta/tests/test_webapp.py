@@ -913,6 +913,57 @@ def test_fast_guard_idle_book_makes_no_network_calls(tmp_path, monkeypatch):
     assert res == {"ok": True, "sold": 0}
 
 
+class _TrimClient:
+    """Sell-only client for _trim_take_profits (full fills at the quoted price)."""
+
+    def __init__(self, prices):
+        self._prices = prices
+        self.sells: list = []
+
+    def market_order(self, symbol, side, quote_qty=None, **kw):
+        assert side == "SELL"
+        self.sells.append((symbol, quote_qty))
+        px = self._prices[symbol]
+        return {"executedQty": str(quote_qty / px),
+                "cummulativeQuoteQty": str(quote_qty), "status": "FILLED"}
+
+
+def test_take_profit_trim_sells_directly_and_latches_per_candle(tmp_path, monkeypatch):
+    """A +25% winner banks its trim IMMEDIATELY via market order — on 2026-08-21
+    ONG spiked +25%, the trim was logged, and NO order existed because the trim
+    rode the rotation plan that the candle gate blocked until tomorrow. The
+    tp_candle latch caps it to once per candle (hourly cycles re-fire all day);
+    a new candle re-arms; sub-$10 trims are skipped (exchange would refuse)."""
+    import zambahola_beta.webapp as wa
+    from zambahola_beta.ledger import Ledger, load_ledger, save_ledger
+    monkeypatch.setenv("ZAMBAHOLA_DATA_DIR", str(tmp_path))
+    led = Ledger()
+    led.record("BUY", "UPUSDT", usd=200.0, price=100.0, fee_bps=0)   # 2.0 qty
+    led.record("BUY", "DUSTUSDT", usd=20.0, price=1.0, fee_bps=0)    # trim ≈ $7.5 < $10
+    save_ledger(led)
+    allp = {"UPUSDT": 126.0, "DUSTUSDT": 1.26}  # both +26%
+    balances = {"UP": 2.0, "DUST": 20.0, "USDT": 50.0}
+    client = _TrimClient(allp)
+    cfg = AppConfig()
+    state = AppState()
+    n = wa._trim_take_profits(client, ["UPUSDT", "DUSTUSDT"], balances, allp,
+                              led, cfg, state, "2026-08-21")
+    assert n == 1 and [s for s, _ in client.sells] == ["UPUSDT"]
+    led2 = load_ledger()
+    want_qty = 2.0 * (1 - cfg.take_profit_frac)
+    assert abs(led2.positions["UPUSDT"].qty - want_qty) < 0.03
+    assert led2.realized > 0  # partial sale above avg banked real profit
+    assert state.tp_candle["UPUSDT"] == "2026-08-21"
+    assert balances["UP"] < 2.0  # wallet cache reduced so the plan can't resell it
+    # same candle -> latched, nothing sold even though still +26%
+    assert wa._trim_take_profits(client, ["UPUSDT"], balances, allp,
+                                 led2, cfg, state, "2026-08-21") == 0
+    # new candle -> re-armed, trims the (still-winning) remainder again
+    assert wa._trim_take_profits(client, ["UPUSDT"], balances, allp,
+                                 led2, cfg, state, "2026-08-22") == 1
+    assert state.tp_candle["UPUSDT"] == "2026-08-22"
+
+
 def test_exec_mutex_makes_overlapping_order_paths_skip(tmp_path, monkeypatch):
     """If the hourly cycle is mid-flight, the fast guard skips instead of
     double-selling the same coin (and vice versa)."""
